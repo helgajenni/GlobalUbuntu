@@ -1,0 +1,70 @@
+<launch>
+    <!--
+        lss_system.launch
+        =================
+        Launch untuk hardware nyata.
+        Menggunakan metode lengkap: RRT* + G2CBS + ILOS + PID (sama seperti simulasi).
+
+        Arsitektur:
+          Web UI → rosbridge → waypoint_loader → /waypoints/mission_1/in
+                                                        ↓
+                                                 path_planning.py (hardware_mode=true)
+                                                (RRT* + G2CBS + ILOS + PID)
+                                                        ↓
+                                         /autonomy/pathfollowing (Twist)
+                                                        ↓
+                                              differential_control.py
+                                                        ↓
+                                                  Motor + Rudder
+
+          boat_tf.py → /tf_simple/pose (GPS) → path_planning.py (baca posisi kapal)
+                     → /tf_simple/yaw  (IMU) → path_planning.py (baca heading kapal)
+    -->
+
+    <!-- Load semua parameter (ctrl, rrt, usv, lmpc) ke ROS param server -->
+    <rosparam file="$(find lss_autonomy)/config/sim_params.yaml" command="load" />
+
+    <!-- Waypoint Loader: publish waypoints ke /waypoints/mission_1/in -->
+    <node pkg="lss_autonomy" type="waypoint_loader.py" name="waypoint_loader" output="screen">
+        <param name="waypoints_file" value="$(find lss_autonomy)/config/waypoints.yaml" />
+    </node>
+
+    <!-- ROS Bridge: koneksi Web UI via WebSocket port 9090 -->
+    <include file="$(find rosbridge_server)/launch/rosbridge_websocket.launch">
+        <arg name="port" value="9090"/>
+    </include>
+
+    <!-- Localization: GPS → /tf_simple/pose, IMU → /tf_simple/yaw -->
+    <node pkg="lss_localization" type="boat_tf.py" name="boat_localization" output="screen" />
+
+    <!-- Node Vision: Object Detection & Tracking -->
+    <node pkg="lss_vision" type="vision.py" name="vision_node" output="screen" />
+
+    <!--
+        Path Planning: RRT* + G2CBS + ILOS + PID (hardware mode)
+        - Membaca posisi kapal dari GPS (/tf_simple/pose)
+        - Mengirim perintah ke motor via /autonomy/pathfollowing
+        - Menunggu waypoint dari Web UI, menunggu tombol Start
+        (mission_control.py tidak digunakan — path_planning.py menggantikan seluruh fungsinya)
+    -->
+    <node pkg="lss_autonomy" type="path_planning.py" name="usv_core_node" output="screen">
+        <param name="auto_start"    value="false" />
+        <param name="hardware_mode" value="true" />
+    </node>
+
+    <!-- Node Obstacle Avoidance (Vision-based) -->
+    <node pkg="lss_autonomy" type="obstacle_avoidance.py" name="obstacle_avoidance" output="screen" />
+
+    <!-- Controller Utama: /autonomy/pathfollowing → PWM Motor + Rudder -->
+    <node pkg="lss_controller" type="differential_control.py" name="control" output="screen">
+        <!-- Sudut kemudi maksimum fisik (derajat). Mulai kecil → naikkan bertahap. -->
+        <param name="rudder_max_deg" value="40.0" />
+        <!-- Port serial ke MCU/ESC -->
+        <param name="serial_port"    value="/dev/ttyUSB0" />
+        <param name="baud_rate"      value="115200" />
+    </node>
+
+    <!-- Monitoring Publisher -->
+    <node pkg="lss_localization" type="monitoring_publisher.py" name="monit" output="screen" />
+
+</launch>

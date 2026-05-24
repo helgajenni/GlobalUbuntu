@@ -1,0 +1,242 @@
+# config/params.yaml
+# Semua parameter disinkronkan dengan MATLAB reference implementation
+# ================================================================
+
+map:
+  size: [33.0, 50.0]   # [yMax, xMax] dalam meter
+  obstacles:
+    - [10.0, 10.0, 0.25]
+    - [20.0, 20.0, 0.25]
+    - [30.0, 10.0, 0.25]
+    - [40.0, 20.0, 0.25]
+    - [17.0, 16.5, 0.25]
+    - [41.0, 16.0, 0.25]
+
+mission:
+  start:    [1.0,  8.0]
+  waypoint: [25.0, 20.0]
+  goal:     [48.0, 13.0]
+
+safety_margin:  1.5   # lebih besar dari display_margin=1.0 → path jelas di luar lingkaran visual
+display_margin: 1.0
+
+# ── USV Physical Model (Taylor 4-DOF, Identifikasi Baru) ─────────
+usv:
+  L: 1.6
+  B: 0.4
+  m: 11.8
+  g: 9.81
+
+  # Parameter Identifikasi A1-A22 (Model Baru — Surge, Sway, Yaw)
+  # Relasi internal: A10 = (A1/A18)*A19, A11 = (1/A18)*A19
+  A1:   1.5066
+  A2:  -0.7405   # Redaman surge linier
+  A3:   0.4219   # Redaman surge kuadratik (positif pada identifikasi ini)
+  A4:  -0.1397   # Redaman surge kubik
+  A5:  -0.1464   # Redaman sway linier
+  A6:  -3.1952   # Redaman sway kuadratik
+  A7:   4.1189   # Redaman sway kubik
+  A8:   0.0000
+  A9:   0.0000
+  A10:  0.0845   # = (A1/A18)*A19 = (1.5066/0.0178)*0.001
+  A11:  0.0561   # = (1/A18)*A19  = (1/0.0178)*0.001
+  A12: -1.0495   # Redaman yaw linier
+  A13:  1.4038   # Redaman yaw kuadratik
+  A14: -2.0764   # Redaman yaw kubik
+  A15:  0.0010
+  A16:  0.9671   # Coupling |u|r → yaw (threshold instabilitas: u > 1.085 m/s)
+  A17:  0.0021
+  A18:  0.0178   # Koefisien gaya surge (TX → du)
+  A19:  0.0010   # Koefisien gaya sway ke yaw (Fy → dr)
+  A20:  0.0000
+  A21:  0.0000
+  A22:  0.0000
+
+  # Parameter Model Roll (Identifikasi Baru — menggantikan A23-A27)
+  KpLin:   0.0000   # Redaman roll linier (-KpLin * p)
+  KpAbs:   0.0000   # Redaman roll kuadratik (-KpAbs * |p|p)
+  KpCub:   0.0000   # Redaman roll kubik (-KpCub * |p|²p)
+  Kphi:   13.5523   # Momen righting gravitasi (-Kphi * sin(phi))
+  Kfy:    -0.0175   # Coupling gaya sway ke roll (Kfy * Fy)
+  Kv:     -3.3096   # Coupling kecepatan sway ke roll (Kv * v)
+  Kr:     -2.7576   # Coupling yaw rate ke roll (Kr * r)
+  Kdelta:  0.1738   # Efek sudut kemudi ke roll (Kdelta * delta)
+  Kbias:  -0.3631   # Bias roll konstan
+
+  # Limit Aktuator (disesuaikan dengan parameter identifikasi baru)
+  lims:
+    TX:   200.0   # Berkurang: A18 baru 25× lebih besar → gaya surge jauh lebih kecil
+    TY:    60.0   # Gaya sway (bow thruster) [N]
+    TN:  1750.0   # Dinaikkan 50×: A19 baru 50× lebih kecil → TN perlu 50× lebih besar
+    TK:     0.7   # Sudut kemudi delta [rad] ≈ ±40°
+    dTX:  200.0   # Rate limiter surge [N/s]
+    dTN:  7500.0  # Rate limiter yaw, proporsional dengan Kpsi_d=2000 [N/s]
+    dTK:    5.0   # Rate limiter kemudi [rad/s]: rudder gerak lebih pelan
+
+# ── RRT* Path Planning ────────────────────────────────────────────
+rrt:
+  maxIter:  800
+  stepSize: 1.0
+  goalBias: 0.15
+  goalTol:  1.0
+  rewireRad: 3.0
+
+# ── Controller (ILOS + PID 4-DOF) ────────────────────────────────
+ctrl:
+  dt: 0.05
+
+  # ILOS Guidance
+  # Delta: lookahead distance. Aturan: ~10-15% dari panjang segmen terpendek.
+  # Simulasi (path panjang ~30m/segmen): Delta 4.0 oke
+  # Hardware D8 ITS (path pendek ~9-10m/segmen): Delta 1.5 lebih stabil
+  ILOS_Delta: 1.5
+  ILOS_gamma: 0.3
+  ILOS_kappa: 0.3
+  # alpha_psi: filter heading referensi. 0.15 (lebih cepat dari 0.1) agar cepat ikuti kurva
+  alpha_psi:  0.15
+
+  # Surge PID
+  Ku_p:  55.0
+  Ku_i:   0.5
+  Ku_d:   7.0
+
+  # Yaw PID
+  # Kpsi_d kembali ke 2000: Kpsi_d=3500 terlalu melawan putaran di WP → CTE naik
+  # u=0.9 m/s (di bawah threshold) → sistem sudah stabil, tidak perlu D terlalu besar
+  Kpsi_p: 2200.0
+  Kpsi_i:   20.0
+  Kpsi_d: 2000.0
+
+  # Roll PID
+  # Kphi_p diturunkan drastis, Kphi_d dinaikkan: tambah software damping roll
+  # (KpLin model = 0 → satu-satunya damping roll dari PID)
+  Kphi_p:  40.0
+  Kphi_i:   0.3
+  Kphi_d: 300.0
+
+  # Integrator limits
+  intMax_u:   25.0
+  intMax_psi:  1.5   # dikurangi: cegah yaw integral windup
+  intMax_phi:  0.5
+
+  # Misi
+  WP_RADIUS:  2.0    # zona deteksi via-point WP1 & WP2 (harus < 25% panjang segmen)
+  GOAL_RADIUS: 3.0   # zona terminal goal → mulai ramp-down kecepatan (harus > GOAL_TOL)
+  GOAL_TOL:   2.0    # jarak threshold goal tercapai — GPS outdoor noise ~1-3m, minimal 2.0m
+  fade_in:    4.0
+
+  # Speed control
+  # U0_target: kecepatan target hardware (m/s). Ubah ini untuk tuning lapangan.
+  # U0_max   : kecepatan maksimum kapal (m/s) — dipakai untuk normalisasi ke PWM.
+  # SIMULASI : U0_target 0.9 (< 1.085 m/s agar yaw damping tetap positif)
+  # HARDWARE : U0_target 0.5 → aman untuk test lapangan pertama
+  U0_target:      0.5    # m/s — kecepatan target saat hardware test
+  U0_max:         1.5    # m/s — kecepatan max kapal (untuk normalisasi PWM)
+  U0_curv_thresh: 0.08   # deteksi tikungan lebih awal
+  U0_curv_speed:  0.35   # lebih lambat di tikungan (proporsional dengan U0_target baru)
+  alpha_u:        0.25   # lebih halus filter surge
+
+  # Rudder hardware
+  rudder_max_deg: 40.0   # sudut kemudi maksimum fisik (°) — dipakai di differential_control
+
+  #timeout — diperbesar karena kecepatan lebih lambat
+  max_sim_time: 350.0
+
+  # Offset posisi awal sebelum WP1 (simulasi saja, hardware selalu pakai GPS)
+  # 0.0 = tepat di WP1 (default lama)
+  # 1.5 = 1.5m sebelum WP1, berlawanan arah heading path → kapal harus bergerak ke WP1 dulu
+  sim_start_offset: 1.5
+
+# LMPC — Linear Model Predictive Control untuk Dynamic Obstacle Avoidance
+# Referensi: Kufoalor et al. (2020), Journal of Field Robotics
+# ================================================================
+
+lmpc:
+  # ── Sampling & Horizon ───────────────────────────────────────────────────
+  dt:  0.05    # [s] SAMA dengan controller utama
+  dt_mpc : 0.3
+  N:   12      # Prediction horizon: 10 × 0.4s = 4s ke depan
+               # Horizon lebih pendek → arc deviasi lebih kecil (CTE max ~3m bukan 14m)
+  Nc:  6       # Control horizon: 6 ≤ N=10
+
+  # ── State Weight Matrix Q [x, y, psi, u, r] ─────────────────────────────
+  # Makna: seberapa penting tracking masing-masing state
+  # x, y    : tracking posisi (penting untuk CTE kecil)
+  # psi     : tracking heading
+  # u       : tracking kecepatan surge
+  # r       : damping yaw rate (mencegah belok terlalu tajam → roll naik)
+  Q:  [8.0, 10.0, 5.0, 10.0, 0.5]
+  #    x     y    psi   u    r
+
+  # ── Input Weight Matrix R [TX, TN] ──────────────────────────────────────
+  # Makna: penalti penggunaan aktuator
+  # TX kecil: bebas gunakan thrust surge
+  # TN lebih besar: hindari yaw command terlalu agresif (→ kurangi roll)
+  R:  [0.01, 2.0]
+  #    TX     TN
+
+  # ── Terminal Cost Matrix Qf [x, y, psi, u, r] ───────────────────────────
+  # Harus lebih besar dari Q untuk menjamin stabilitas (Qf > Q)
+  Qf: [15.0, 15.0, 6.0, 15.0, 1.0]
+
+  # ── Additional Weights ───────────────────────────────────────────────────
+  W_obs:  300.0   # Obstacle avoidance penalty (sangat besar → prioritas utama)
+  W_cte:   10.0   # Cross-track error penalty
+  W_du:     0.5  # Input smoothness (cegah perubahan TX/TN yang terlalu mendadak)
+
+  # ── Input Constraints ────────────────────────────────────────────────────
+  # HARUS KONSISTEN dengan params.yaml /usv/lims
+  TX_min:    0.0    # Tidak boleh mundur
+  TX_max:  200.0    # Sama dengan /usv/lims/TX
+  TN_min: -800.0   # Sama dengan /usv/lims/TN
+  TN_max:  800.0
+  dTX_max:  100.0   # Rate limiter TX [N/s]
+  dTN_max: 2000.0   # Rate limiter TN [N/s]
+
+  # ── State Constraints ────────────────────────────────────────────────────
+  u_min:      0.8   # Tidak boleh mundur
+  u_max:      1.8   # Sedikit di atas target normal (1.5)
+  r_max_deg: 10.0   # Max yaw rate [deg/s] — dibatasi agar sway tidak meledak
+                    # Analisis: TN_solver=500 Nm hanya bisa stop r≤10 deg/s per step
+
+  # ── Obstacle Safety Parameters ───────────────────────────────────────────
+  # d_safe: jarak minimum yang dibolehkan dari tepi obstacle
+  # (obstacle_radius + d_safe) = radius lingkaran terlarang
+  d_safe:  1.0   # [m] clearance dari tepi obstacle
+                 # obs_radius=0.25 → total exclusion = 1.75m
+
+  # d_warn: jarak dari tepi obstacle saat LMPC mulai aktif
+  d_warn:  2.5  # [m] LMPC aktif jika dist_to_edge < d_warn
+
+  # d_exit: jarak dari tepi obstacle saat LMPC dimatikan
+  d_exit:  4.0   # [m] LMPC off jika dist_to_edge > d_exit
+                 # d_exit > d_warn → hysteresis (mencegah chattering on/off)
+  d_gate: 5.5   # Diperbesar: agar obs2 terdeteksi via TCPA check saat USV masih cukup jauh
+  # ── Speed Reduction Parameters ───────────────────────────────────────────
+  u_slow:   1.5   #disamakan aja karna ini minimu waktu tempuh
+  u_normal: 1.5   # [m/s] kecepatan normal (sama dengan U0_target)
+
+  # ── USV Model Parameters (diambil otomatis dari /usv) ────────────────────
+  # Nilai default jika tidak ditemukan di /usv
+  # A2, A12, A16, A18, A19 dari identifikasi Taylor 4-DOF
+  A2:   -0.7405
+  A12:  -1.0495
+  A16:   0.9671
+  A18:   0.0178
+  A19:   0.0010
+
+# ── Dynamic Obstacles ─────────────────────────────────────────────────────
+# Definisi obstacle untuk simulasi
+# Digunakan oleh path_planning.py untuk inisialisasi DYN_OBS
+dynamic_obstacles:
+  - x0: 13.75
+    y0: 5.5
+    r:  0.25
+    vx: 0.00
+    vy: 0.60
+
+  - x0: 28.5
+    y0: 28.0
+    r:  0.25
+    vx: 0.00
+    vy: -0.25

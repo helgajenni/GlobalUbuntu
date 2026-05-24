@@ -1,0 +1,56 @@
+<launch>
+    <!--
+        lss_webui_sim.launch
+        ====================
+        Simulasi USV dengan waypoint dari Web UI (tanpa hardware).
+        Menggunakan metode lengkap: RRT* + G2CBS + ILOS + PID (sama seperti RViz sim).
+
+        Arsitektur:
+          Web UI → rosbridge → waypoint_loader → /waypoints/mission_1/in
+                                                        ↓
+                                                 path_planning.py
+                                                (RRT* + G2CBS + ILOS + PID)
+                                                        ↓
+                                         /tf_simple/pose  (posisi simulasi → web UI)
+                                         /tf_simple/yaw   (heading simulasi → web UI)
+                                         /autonomy/mission_manager/wp_reached
+                                         /autonomy/mission_manager/distance_to_wp
+
+        Cara menjalankan:
+          roslaunch lss_autonomy lss_webui_sim.launch
+    -->
+
+    <!-- Parameter simulasi: ukuran map, USV params, RRT*, controller, LMPC -->
+    <rosparam file="$(find lss_autonomy)/config/sim_params.yaml" command="load" />
+
+    <!-- Waypoint Loader: publish waypoints ke /waypoints/mission_1/in -->
+    <node pkg="lss_autonomy" type="waypoint_loader.py" name="waypoint_loader" output="screen">
+        <param name="waypoints_file" value="$(find lss_autonomy)/config/waypoints.yaml" />
+    </node>
+
+    <!-- ROS Bridge: koneksi Web UI via WebSocket port 9090 -->
+    <include file="$(find rosbridge_server)/launch/rosbridge_websocket.launch">
+        <arg name="port" value="9090"/>
+    </include>
+
+    <!--
+        Path Planning: RRT* + G2CBS + ILOS + PID
+        - Menunggu waypoint dari Web UI (atau fallback ke waypoints.yaml)
+        - Menunggu tombol Start dari Web UI
+        - Mempublikasikan posisi simulasi ke /tf_simple/pose (terlihat di web UI)
+        - Mempublikasikan WP reached dan distance ke topic mission_manager
+        (mission_control.py tidak digunakan — path_planning.py menggantikan seluruh fungsinya)
+    -->
+    <node pkg="lss_autonomy" type="path_planning.py" name="usv_core_node" output="screen">
+        <param name="auto_start"    value="false" />
+        <param name="hardware_mode" value="false" />
+    </node>
+
+    <!-- RViz Visualizer: hitung dan publish marker kapal, jalur, obstacle -->
+    <node pkg="lss_autonomy" type="rviz_visualizer.py" name="rviz_visualizer" output="screen" />
+
+    <!-- RViz GUI: tampilkan visualisasi simulasi -->
+    <node pkg="rviz" type="rviz" name="rviz"
+          args="-d $(find lss_autonomy)/rviz/usv_sim.rviz" />
+
+</launch>

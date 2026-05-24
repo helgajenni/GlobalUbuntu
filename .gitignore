@@ -1,0 +1,22 @@
+# Catkin build output — generate ulang dengan catkin_make
+build/
+devel/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# ROS log files
+*.log
+logs/
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*~
+
+# Summary / notes lokal
+k.summary

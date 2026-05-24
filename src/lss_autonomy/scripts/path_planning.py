@@ -1,0 +1,1194 @@
+#!/usr/bin/env python3
+"""
+USV Path Planning Node — lss_autonomy
+RRT* + G2CBS C^2 + ILOS + PID Taylor 4-DOF + LMPC
+
+Diintegrasikan ke dalam workspace LSS_01 dari usv_ros (helgajenni/usv_ros).
+Simulasi berjalan sepenuhnya di ruang koordinat lokal (meter).
+Waypoint misi diambil dari ROS Parameter Server (/mission/start, /mission/waypoint, /mission/goal).
+"""
+import sys
+import os
+from time import time
+
+# Pastikan modul sibling (usv_dynamics, ilos_pid_controller, lmpc_controller)
+# bisa diimport dari direktori scripts yang sama
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import rospy
+import numpy as np
+import math
+import random
+import csv
+import json
+import matplotlib.pyplot as plt
+
+from geometry_msgs.msg import Pose2D, PoseStamped, Point, Twist
+from nav_msgs.msg import Path
+from std_msgs.msg import Int32, Float64, String, Bool
+from visualization_msgs.msg import Marker, MarkerArray
+
+from usv_dynamics import USVDynamics
+from ilos_pid_controller import USVController
+from lmpc_controller import LMPCController
+
+
+# ================================================================
+#  G2CBS — C² Cubic Bezier Spline
+# ================================================================
+
+def _natural_spline_M(t_arr, y_arr):
+    n = len(y_arr)
+    if n <= 2:
+        return np.zeros(n)
+    h = np.diff(t_arr)
+    A = np.zeros((n, n))
+    d = np.zeros(n)
+    A[0, 0] = 1.0
+    A[-1, -1] = 1.0
+    for i in range(1, n - 1):
+        A[i, i-1] = h[i-1]
+        A[i, i]   = 2.0 * (h[i-1] + h[i])
+        A[i, i+1] = h[i]
+        d[i] = 6.0 * ((y_arr[i+1] - y_arr[i]) / h[i]
+                      - (y_arr[i] - y_arr[i-1]) / h[i-1])
+    return np.linalg.solve(A, d)
+
+
+def smooth_path_g2cbs_c2(raw_path, n_per_seg=40):
+    keep = np.r_[True, np.linalg.norm(np.diff(raw_path, axis=0), axis=1) > 1e-8]
+    P = raw_path[keep]
+    if len(P) <= 2:
+        return P
+    n = len(P)
+    t_arr = np.zeros(n)
+    for i in range(1, n):
+        t_arr[i] = t_arr[i-1] + np.linalg.norm(P[i] - P[i-1])
+    if t_arr[-1] < 1e-9:
+        return P
+    h  = np.diff(t_arr)
+    Mx = _natural_spline_M(t_arr, P[:, 0])
+    My = _natural_spline_M(t_arr, P[:, 1])
+    sx = np.diff(P[:, 0]) / h
+    sy = np.diff(P[:, 1]) / h
+    mx = np.zeros(n); my = np.zeros(n)
+    mx[0] = sx[0]  - h[0] * (2*Mx[0]  + Mx[1])  / 6.0
+    my[0] = sy[0]  - h[0] * (2*My[0]  + My[1])  / 6.0
+    for i in range(1, n - 1):
+        mx[i] = 0.5 * (sx[i-1] + h[i-1]*(Mx[i-1] + 2*Mx[i]) / 6.0
+                       + sx[i]  - h[i]  *(2*Mx[i] + Mx[i+1]) / 6.0)
+        my[i] = 0.5 * (sy[i-1] + h[i-1]*(My[i-1] + 2*My[i]) / 6.0
+                       + sy[i]  - h[i]  *(2*My[i] + My[i+1]) / 6.0)
+    mx[-1] = sx[-1] + h[-1] * (Mx[-2] + 2*Mx[-1]) / 6.0
+    my[-1] = sy[-1] + h[-1] * (My[-2] + 2*My[-1]) / 6.0
+    tau = np.linspace(0, 1, n_per_seg).reshape(-1, 1)
+    segments = []
+    for i in range(n - 1):
+        hi = h[i]
+        b0 = P[i]; b3 = P[i+1]
+        b1 = b0 + (hi / 3.0) * np.array([mx[i],   my[i]])
+        b2 = b3 - (hi / 3.0) * np.array([mx[i+1], my[i+1]])
+        pts = ((1-tau)**3*b0 + 3*(1-tau)**2*tau*b1
+               + 3*(1-tau)*tau**2*b2 + tau**3*b3)
+        segments.append(pts[1:] if i > 0 else pts)
+    result = np.vstack(segments)
+    keep2  = np.r_[True, np.linalg.norm(np.diff(result, axis=0), axis=1) > 1e-8]
+    return result[keep2]
+
+
+def downsample_path(path, min_dist=3.0):
+    if len(path) < 3:
+        return path
+    res = [path[0]]
+    for pt in path[1:-1]:
+        if np.linalg.norm(pt - res[-1]) > min_dist:
+            res.append(pt)
+    res.append(path[-1])
+    return np.array(res)
+
+
+def smooth_path_chaikin(path, iterations=4):
+    if len(path) < 3:
+        return path
+    curr_path = path
+    for _ in range(iterations):
+        smoothed = [curr_path[0]]
+        for i in range(len(curr_path) - 1):
+            p0 = curr_path[i]; p1 = curr_path[i+1]
+            smoothed.extend([0.75*p0 + 0.25*p1, 0.25*p0 + 0.75*p1])
+        smoothed.append(curr_path[-1])
+        curr_path = np.array(smoothed)
+    return curr_path
+
+
+def compute_path_curvature(path):
+    n = len(path)
+    if n < 3:
+        return np.zeros(n)
+    x, y = path[:, 0], path[:, 1]
+    d = np.maximum(np.sqrt(np.diff(x)**2 + np.diff(y)**2), 1e-12)
+    s = np.r_[0, np.cumsum(d)]
+    xp  = np.zeros(n); yp  = np.zeros(n)
+    xpp = np.zeros(n); ypp = np.zeros(n)
+    for i in range(1, n - 1):
+        h1 = s[i]-s[i-1]; h2 = s[i+1]-s[i]
+        xp[i]  = (x[i+1]*h1**2 + x[i]*(h2**2-h1**2) - x[i-1]*h2**2) / (h1*h2*(h1+h2))
+        yp[i]  = (y[i+1]*h1**2 + y[i]*(h2**2-h1**2) - y[i-1]*h2**2) / (h1*h2*(h1+h2))
+        xpp[i] = 2*(x[i+1]*h1 - x[i]*(h1+h2) + x[i-1]*h2) / (h1*h2*(h1+h2))
+        ypp[i] = 2*(y[i+1]*h1 - y[i]*(h1+h2) + y[i-1]*h2) / (h1*h2*(h1+h2))
+    xp[0]  = (x[1]-x[0])/(s[1]-s[0]);     yp[0]  = (y[1]-y[0])/(s[1]-s[0])
+    xp[-1] = (x[-1]-x[-2])/(s[-1]-s[-2]); yp[-1] = (y[-1]-y[-2])/(s[-1]-s[-2])
+    xpp[0] = xpp[1];  ypp[0]  = ypp[1]
+    xpp[-1]= xpp[-2]; ypp[-1] = ypp[-2]
+    den = np.maximum((xp**2 + yp**2)**1.5, 1e-9)
+    return (xp*ypp - yp*xpp) / den
+
+
+def repair_path_obstacles(path, obs, margin):
+    path = path.copy()
+    for _ in range(30):
+        any_fixed = False
+        for i in range(1, len(path) - 1):
+            for o in obs:
+                dx   = path[i, 0] - o[0]; dy = path[i, 1] - o[1]
+                dist = math.hypot(dx, dy); excl = o[2] + margin
+                if dist < excl:
+                    if dist < 1e-6: dx, dy, dist = 1.0, 0.0, 1.0
+                    path[i, 0] = o[0] + excl * dx / dist
+                    path[i, 1] = o[1] + excl * dy / dist
+                    any_fixed  = True
+        if not any_fixed:
+            break
+    return path
+
+
+# ================================================================
+#  RRT* Global Path Planner
+# ================================================================
+
+def is_collision_free(p1, p2, obs, margin):
+    dist  = math.hypot(p2[0]-p1[0], p2[1]-p1[1])
+    steps = max(20, int(dist / 0.5))
+    for s in np.linspace(0, 1, steps):
+        px = p1[0] + s*(p2[0]-p1[0]); py = p1[1] + s*(p2[1]-p1[1])
+        for o in obs:
+            if math.hypot(px-o[0], py-o[1]) < (o[2]+margin):
+                return False
+    return True
+
+
+def shortcut_path(path, obs, margin, n_iter=600, max_shortcut_m=15.0):
+    path = list(path)
+    for _ in range(n_iter):
+        if len(path) < 3: break
+        i = random.randint(0, len(path) - 3)
+        j = random.randint(i + 2, min(i + 20, len(path) - 1))
+        dist_ij = np.linalg.norm(np.array(path[j]) - np.array(path[i]))
+        if dist_ij <= max_shortcut_m and is_collision_free(
+                np.array(path[i]), np.array(path[j]), obs, margin):
+            path = path[:i+1] + path[j:]
+    return np.array(path)
+
+
+def rrt_star(start_pt, goal_pt, obs, map_sz, rrt_p, margin):
+    nodes   = [np.array(start_pt)]
+    parents = [0]
+    costs   = [0.0]
+    for _ in range(rrt_p['maxIter']):
+        if random.random() < rrt_p['goalBias']:
+            sample = np.array(goal_pt)
+        else:
+            sample = np.array([random.uniform(0, map_sz[1]),
+                               random.uniform(0, map_sz[0])])
+        dists   = np.linalg.norm(np.array(nodes) - sample, axis=1)
+        n_idx   = np.argmin(dists); nearest = nodes[n_idx]
+        dir_vec = sample - nearest; dist = np.linalg.norm(dir_vec)
+        new_pt  = nearest + rrt_p['stepSize']*(dir_vec/dist) if dist > rrt_p['stepSize'] else sample
+        if not (0 <= new_pt[0] <= map_sz[1] and 0 <= new_pt[1] <= map_sz[0]): continue
+        if not is_collision_free(nearest, new_pt, obs, margin): continue
+        dists_new   = np.linalg.norm(np.array(nodes) - new_pt, axis=1)
+        near_idx    = np.where(dists_new <= rrt_p['rewireRad'])[0]
+        best_parent = n_idx
+        best_cost   = costs[n_idx] + np.linalg.norm(new_pt - nodes[n_idx])
+        for ni in near_idx:
+            c = costs[ni] + np.linalg.norm(new_pt - nodes[ni])
+            if c < best_cost and is_collision_free(nodes[ni], new_pt, obs, margin):
+                best_parent = ni; best_cost = c
+        nodes.append(new_pt); parents.append(best_parent); costs.append(best_cost)
+        new_i = len(nodes) - 1
+        for ni in near_idx:
+            nc = costs[new_i] + np.linalg.norm(nodes[ni] - new_pt)
+            if nc < costs[ni] and is_collision_free(new_pt, nodes[ni], obs, margin):
+                parents[ni] = new_i; costs[ni] = nc
+        if np.linalg.norm(new_pt - goal_pt) < rrt_p['goalTol']: break
+    dists_goal = np.linalg.norm(np.array(nodes) - goal_pt, axis=1)
+    goal_idx   = np.argmin(dists_goal)
+    path = [np.array(goal_pt)]; idx = goal_idx
+    while idx != 0:
+        path.append(nodes[idx]); idx = parents[idx]
+    path.append(np.array(start_pt)); path.reverse()
+    return np.array(path)
+
+
+# ================================================================
+#  LOGGING & PLOT
+# ================================================================
+
+def save_and_plot_results(log_data):
+    # Simpan CSV dan plot ke home directory
+    home_dir = os.path.expanduser("~")
+    csv_path  = os.path.join(home_dir, "usv_simulation_results.csv")
+    plot_path = os.path.join(home_dir, "usv_performance_lmpc.png")
+
+    with open(csv_path, mode='w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['Time','Psi_deg','Psi_err_deg','CTE_m',
+                    'Surge_u','Sway_v','Yaw_Rate_r_deg',
+                    'Yaw_Torque_TN','Roll_phi_deg','Roll_Rate_p_deg',
+                    'Mode','Obs_MinDist_m'])
+        for row in log_data:
+            w.writerow(row)
+
+    t        = [r[0]  for r in log_data]
+    psi      = [r[1]  for r in log_data]
+    psi_err  = [r[2]  for r in log_data]
+    cte      = [r[3]  for r in log_data]
+    u_log    = [r[4]  for r in log_data]
+    v_log    = [r[5]  for r in log_data]
+    r_log    = [r[6]  for r in log_data]
+    tn_log   = [r[7]  for r in log_data]
+    phi_log  = [r[8]  for r in log_data]
+    p_log    = [r[9]  for r in log_data]
+    mode_arr = [r[10] for r in log_data]
+    obs_dist = [r[11] for r in log_data]
+
+    cte_arr = np.array(cte)
+    rospy.loginfo("=== ANALISIS ERROR ===")
+    rospy.loginfo(f"Max |CTE|  : {np.max(np.abs(cte_arr)):.3f} m")
+    rospy.loginfo(f"MAE CTE    : {np.mean(np.abs(cte_arr)):.3f} m")
+    rospy.loginfo(f"RMSE CTE   : {np.sqrt(np.mean(cte_arr**2)):.3f} m")
+    n_lmpc = sum(1 for m in mode_arr if m != 'GLOBAL')
+    rospy.loginfo(f"LMPC aktif : {n_lmpc}/{len(mode_arr)} steps "
+                  f"({100*n_lmpc/max(len(mode_arr),1):.1f}%)")
+    rospy.loginfo(f"CSV  → {csv_path}")
+    rospy.loginfo(f"Plot → {plot_path}")
+
+    mode_color = {
+        'GLOBAL':      'lightblue',
+        'LMPC_AVOID':  'lightyellow',
+        'LMPC_RETURN': 'lightsalmon',
+    }
+
+    def shade_modes(ax, t_arr, m_arr):
+        if len(t_arr) < 2: return
+        i0 = 0
+        for i in range(1, len(m_arr)):
+            if m_arr[i] != m_arr[i-1] or i == len(m_arr)-1:
+                c = mode_color.get(m_arr[i0], 'white')
+                ax.axvspan(t_arr[i0], t_arr[min(i, len(t_arr)-1)],
+                           alpha=0.25, color=c, zorder=0)
+                i0 = i
+
+    def make_plot(ax, t_arr, y_arr, m_arr, title, color='steelblue',
+                  hline=None, hline_label=None, hline_color='r'):
+        shade_modes(ax, t_arr, m_arr)
+        ax.plot(t_arr, y_arr, color=color, linewidth=1.2, zorder=2)
+        if hline is not None:
+            ax.axhline(y=hline, color=hline_color, linestyle='--',
+                       linewidth=1, label=hline_label, zorder=1)
+            if hline_label: ax.legend(fontsize=7)
+        ax.set_title(title, fontsize=9)
+        ax.set_xlabel('t [s]', fontsize=8)
+        ax.grid(True, alpha=0.4)
+
+    import matplotlib.patches as mpatches
+    fig, axs = plt.subplots(3, 4, figsize=(22, 12))
+    fig.suptitle('USV States Performance — LMPC + ILOS', fontsize=13)
+
+    make_plot(axs[0,0], t, psi,     mode_arr, 'Heading ψ [deg]')
+    make_plot(axs[0,1], t, psi_err, mode_arr, 'Heading Error [deg]', color='green')
+    make_plot(axs[0,2], t, cte,     mode_arr, 'Cross-Track Error [m]', color='purple')
+
+    shade_modes(axs[0,3], t, mode_arr)
+    axs[0,3].plot(t, obs_dist, color='darkred', linewidth=1.2, zorder=2)
+    axs[0,3].axhline(y=1.0, color='red',    linestyle='--', label='d_safe=1.0m')
+    axs[0,3].axhline(y=2.5, color='orange', linestyle='--', label='d_warn=2.5m')
+    axs[0,3].legend(fontsize=7)
+    axs[0,3].set_title('Min Obstacle Distance [m]', fontsize=9)
+    axs[0,3].set_xlabel('t [s]', fontsize=8)
+    axs[0,3].grid(True, alpha=0.4)
+
+    make_plot(axs[1,0], t, u_log, mode_arr, 'Surge u [m/s]',
+              hline=1.5, hline_label='u_target=1.5')
+    make_plot(axs[1,1], t, v_log, mode_arr, 'Sway v [m/s]',       color='cyan')
+    make_plot(axs[1,2], t, r_log, mode_arr, 'Yaw Rate r [deg/s]', color='green')
+
+    mode_num = [0 if m=='GLOBAL' else (1 if m=='LMPC_AVOID' else 2) for m in mode_arr]
+    axs[1,3].fill_between(t, mode_num, step='post', alpha=0.6, color='orange')
+    axs[1,3].set_yticks([0, 1, 2])
+    axs[1,3].set_yticklabels(['GLOBAL', 'AVOID', 'RETURN'], fontsize=8)
+    axs[1,3].set_title('Mode Timeline', fontsize=9)
+    axs[1,3].set_xlabel('t [s]', fontsize=8)
+    axs[1,3].grid(True, alpha=0.4)
+
+    make_plot(axs[2,0], t, tn_log,  mode_arr, 'Yaw Torque TN [Nm]', color='purple')
+    make_plot(axs[2,1], t, phi_log, mode_arr, 'Roll φ [deg]')
+    make_plot(axs[2,2], t, p_log,   mode_arr, 'Roll Rate p [deg/s]', color='cyan')
+
+    legend_els = [
+        mpatches.Patch(facecolor='lightblue',   alpha=0.5, label='GLOBAL (RRT* + ILOS)'),
+        mpatches.Patch(facecolor='lightyellow', alpha=0.5, label='LMPC_AVOID'),
+        mpatches.Patch(facecolor='lightsalmon', alpha=0.5, label='LMPC_RETURN'),
+    ]
+    axs[2,3].axis('off')
+    axs[2,3].legend(handles=legend_els, loc='center', fontsize=11,
+                    title='Mode Legend', title_fontsize=12)
+
+    plt.tight_layout()
+    plt.savefig(plot_path, dpi=150, bbox_inches='tight')
+    rospy.loginfo(f"Plot disimpan: {plot_path}")
+    plt.show()
+
+
+def get_obstacle_states(dyn_obs, t):
+    obs_list = []
+    for o in dyn_obs:
+        ox = o['x0'] + o['vx'] * t
+        oy = o['y0'] + o['vy'] * t
+        obs_list.append((ox, oy, o['r'], o['vx'], o['vy']))
+    return obs_list
+
+
+def publish_dynamic_obstacles(pub, dyn_obs, t, frame_id="map"):
+    ma = MarkerArray()
+    for idx, o in enumerate(dyn_obs):
+        ox = o['x0'] + o['vx'] * t
+        oy = o['y0'] + o['vy'] * t
+        m = Marker()
+        m.header.frame_id = frame_id; m.header.stamp = rospy.Time.now()
+        m.ns = "dynamic_obstacles"; m.id = idx
+        m.type = Marker.CYLINDER; m.action = Marker.ADD
+        m.pose.position.x = ox; m.pose.position.y = oy
+        m.pose.position.z = 0.1; m.pose.orientation.w = 1.0
+        m.scale.x = o['r']*2; m.scale.y = o['r']*2; m.scale.z = 0.2
+        m.color.r = 1.0; m.color.g = 0.2; m.color.b = 0.2; m.color.a = 0.85
+        ma.markers.append(m)
+        label = Marker()
+        label.header.frame_id = frame_id; label.header.stamp = rospy.Time.now()
+        label.ns = "dynamic_obstacles_label"; label.id = idx + 100
+        label.type = Marker.TEXT_VIEW_FACING; label.action = Marker.ADD
+        label.pose.position.x = ox; label.pose.position.y = oy
+        label.pose.position.z = 0.5; label.pose.orientation.w = 1.0
+        label.scale.z = 0.4
+        label.color.r = 1.0; label.color.g = 1.0; label.color.b = 1.0; label.color.a = 1.0
+        label.text = f"DYN{idx+1}"
+        ma.markers.append(label)
+    pub.publish(ma)
+
+
+# ================================================================
+#  WEB UI WAYPOINT READER
+# ================================================================
+
+def try_get_webui_waypoints(timeout=8.0):
+    """
+    Coba ambil waypoint dari web UI via /waypoints/mission_1/in (topik latched).
+    Mengembalikan list of (x, y) jika berhasil, atau None jika timeout.
+    Memerlukan minimal 2 titik waypoint.
+    """
+    try:
+        rospy.loginfo(f"Menunggu waypoint dari web UI di /waypoints/mission_1/in "
+                      f"(timeout={timeout:.0f}s)...")
+        msg = rospy.wait_for_message('/waypoints/mission_1/in', Path, timeout=timeout)
+        if len(msg.poses) < 2:
+            rospy.logwarn(f"Waypoint dari web UI hanya {len(msg.poses)} titik "
+                          f"(minimal 2). Gunakan sim_params.yaml.")
+            return None
+        pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
+        rospy.loginfo(f"Menerima {len(pts)} waypoint dari web UI: {pts}")
+        return pts
+    except rospy.ROSException:
+        rospy.loginfo("Tidak ada waypoint dari web UI (timeout). "
+                      "Gunakan sim_params.yaml.")
+        return None
+
+
+# ================================================================
+#  MAIN ROS LOOP
+# ================================================================
+
+def main_ros_loop():
+    rospy.init_node('usv_core_node', anonymous=False)
+
+    pub_pose      = rospy.Publisher('/usv/pose',              Pose2D,      queue_size=10)
+    pub_path      = rospy.Publisher('/usv/planned_path',      Path,        queue_size=1, latch=True)
+    pub_raw       = rospy.Publisher('/usv/raw_path',          Path,        queue_size=1, latch=True)
+    pub_dyn_obs   = rospy.Publisher('/usv/dynamic_obstacles', MarkerArray, queue_size=1)
+    pub_local_ref = rospy.Publisher('/usv/local_ref_path',    Path,        queue_size=1)
+    pub_local_opt = rospy.Publisher('/usv/local_opt_path',    Path,        queue_size=1)
+    pub_junction  = rospy.Publisher('/usv/wp_junction_idx',  Int32,       queue_size=1, latch=True)
+    pub_tf_pose   = rospy.Publisher('/tf_simple/pose',       Point,       queue_size=10)
+    pub_tf_yaw    = rospy.Publisher('/tf_simple/yaw',        Float64,     queue_size=10)
+    pub_state     = rospy.Publisher('/autonomy/mission_manager/state', String, queue_size=5, latch=True)
+    pub_cmd       = rospy.Publisher('/autonomy/pathfollowing',          Twist,  queue_size=1)
+    pub_dist      = rospy.Publisher('/autonomy/mission_manager/distance_to_wp', Float64, queue_size=1)
+    pub_wp_reach   = rospy.Publisher('/autonomy/mission_manager/wp_reached',     String,  queue_size=10)
+    pub_static_obs = rospy.Publisher('/usv/static_obstacles',  MarkerArray, queue_size=1, latch=True)
+    pub_telemetry  = rospy.Publisher('/telemetry/nav_status',  String,      queue_size=10)
+    pub_cte        = rospy.Publisher('/usv/cte',              Float64,     queue_size=10)
+    pub_path_json  = rospy.Publisher('/usv/planned_path_json', String,      queue_size=1, latch=True)
+    pub_raw_json   = rospy.Publisher('/usv/raw_path_json',     String,      queue_size=1, latch=True)
+
+    # Hapus param lama dari sesi sebelumnya agar rviz_visualizer tidak baca nilai stale
+    for _p in ['/usv/webui_mode', '/usv/coord_shift', '/usv/actual_start',
+               '/usv/actual_goal', '/usv/actual_via']:
+        if rospy.has_param(_p):
+            rospy.delete_param(_p)
+
+    # ── Kontrol Start/Stop dari Web UI ───────────────────────────
+    _ctrl = {'running': False, 'restart': False, 'speed': None, 'static_obs': []}
+
+    def _cmd_cb(msg):
+        cmd = msg.data.lower().strip()
+        if cmd == 'start':
+            _ctrl['running'] = True
+            pub_state.publish(String(data='running'))
+            rospy.loginfo("[WebUI] START → simulasi dimulai")
+        elif cmd == 'stop':
+            _ctrl['running'] = False
+            pub_state.publish(String(data='stopped'))
+            rospy.loginfo("[WebUI] STOP → simulasi dihentikan")
+        elif cmd == 'restart':
+            _ctrl['running'] = False
+            _ctrl['restart'] = True
+            pub_state.publish(String(data='restarting'))
+            rospy.loginfo("[WebUI] RESTART → node akan restart")
+
+    rospy.Subscriber('/autonomy/mission_manager/state_cmd', String, _cmd_cb)
+
+    # ── Speed dari Web UI slider ──────────────────────────────────────
+    def _speed_cb(msg):
+        val = float(msg.data)
+        if val > 0.0:
+            _ctrl['speed'] = float(np.clip(val, 0.1, 2.0))
+            rospy.loginfo_throttle(5.0,
+                "[WebUI] Speed target: %.2f m/s", _ctrl['speed'])
+        else:
+            _ctrl['speed'] = None
+            rospy.loginfo("[WebUI] Speed reset ke default sim_params")
+
+    # ── Obstacle statis dari Web UI ───────────────────────────────────
+    def _static_obs_cb(msg):
+        try:
+            _obs = json.loads(msg.data)
+            _ctrl['static_obs'] = [(float(o['x']), float(o['y']), float(o['r']))
+                                    for o in _obs]
+            # Simpan ke rosparam agar persisten jika node di-restart
+            rospy.set_param('/mission/static_obstacles',
+                            [[o[0], o[1], o[2]] for o in _ctrl['static_obs']])
+            rospy.loginfo("[WebUI] %d static obstacle diterima:", len(_ctrl['static_obs']))
+            for _i, _o in enumerate(_ctrl['static_obs']):
+                rospy.loginfo("  Obs%d: pos=(%.2f, %.2f)  r=%.2f m",
+                              _i + 1, _o[0], _o[1], _o[2])
+        except Exception as _e:
+            rospy.logwarn("[WebUI] Gagal parse /mission/static_obstacles: %s", str(_e))
+
+    rospy.Subscriber('/autonomy/mission_manager/speed', Float64, _speed_cb)
+    rospy.Subscriber('/mission/static_obstacles',        String,  _static_obs_cb)
+
+    # Restore obstacle statis dari rosparam (persisten antar restart node)
+    _obs_saved = rospy.get_param('/mission/static_obstacles', [])
+    if _obs_saved:
+        _ctrl['static_obs'] = [(float(o[0]), float(o[1]), float(o[2]))
+                                for o in _obs_saved]
+        rospy.loginfo("[Restore] %d static obstacle dari rosparam",
+                      len(_ctrl['static_obs']))
+
+    auto_start = rospy.get_param('~auto_start', False)
+    if auto_start:
+        # Mode RViz: langsung mulai tanpa menunggu tombol Start
+        _ctrl['running'] = True
+        pub_state.publish(String(data='running'))
+        rospy.loginfo("Auto-start aktif → simulasi langsung dimulai (mode RViz)")
+    else:
+        # Mode Web UI: tunggu tombol Start
+        pub_state.publish(String(data='idle'))
+        rospy.loginfo("=" * 50)
+        rospy.loginfo("Simulasi SIAP. Tekan 'Start' di web UI untuk mulai.")
+        rospy.loginfo("=" * 50)
+        _rate_idle = rospy.Rate(5)
+        while not rospy.is_shutdown() and not _ctrl['running']:
+            if _ctrl['restart']:
+                rospy.signal_shutdown("restart")
+                return
+            _rate_idle.sleep()
+
+    if rospy.is_shutdown():
+        return
+
+    hardware_mode = rospy.get_param('~hardware_mode', False)
+    _gps = {'x': None, 'y': None, 'yaw': None}
+    # Flag obstacle — saat True, path_planning BERHENTI publish ke /autonomy/pathfollowing
+    # agar tidak bentrok dengan obstacle_avoidance.py yang publish ke topik yang sama.
+    # 'last_seen': timestamp terakhir kali obstacle = True (untuk auto-timeout)
+    _obstacle = {'detected': False, 'last_seen': 0.0}
+
+    if hardware_mode:
+        def _pose_cb(msg): _gps['x'] = msg.x; _gps['y'] = msg.y
+        def _yaw_cb(msg):  _gps['yaw'] = msg.data
+        def _obs_cb(msg):
+            _obstacle['detected'] = msg.data
+            if msg.data:
+                _obstacle['last_seen'] = time()   # catat kapan terakhir detected
+                rospy.loginfo_throttle(2.0, "[HW Mode] Obstacle detected — "
+                                       "path_planning pause, obstacle_avoidance aktif")
+        rospy.Subscriber('/tf_simple/pose',        Point,   _pose_cb)
+        rospy.Subscriber('/tf_simple/yaw',         Float64, _yaw_cb)
+        rospy.Subscriber('/autonomy/obstacle_status', Bool, _obs_cb)
+        rospy.loginfo("[HW Mode] Aktif — posisi kapal dari GPS (/tf_simple/pose)")
+
+    random.seed(10); np.random.seed(10)
+
+    # ── Coba ambil waypoint dari web UI dulu ──────────────────────
+    webui_pts = try_get_webui_waypoints(timeout=8.0)
+    margin    = rospy.get_param('/safety_margin', 1.5)
+
+    if webui_pts is not None:
+        # Koordinat dari web UI (D8 ITS local frame, bisa negatif)
+        # → geser ke ruang positif dengan margin 5m
+        all_pts = np.array(webui_pts, dtype=float)
+        WMAP_MARGIN = 5.0
+        x_min, y_min = all_pts.min(axis=0)
+        x_max, y_max = all_pts.max(axis=0)
+        shift    = np.array([x_min - WMAP_MARGIN, y_min - WMAP_MARGIN])
+        all_pts -= shift
+        map_size = [float(y_max - y_min + 2 * WMAP_MARGIN),
+                    float(x_max - x_min + 2 * WMAP_MARGIN)]
+        # Obstacle statis dari web UI (D8 ITS local → algo space via shift)
+        _obs_d8 = _ctrl['static_obs']
+        if _obs_d8:
+            obs = [[float(o[0]) - float(shift[0]),
+                    float(o[1]) - float(shift[1]),
+                    float(o[2])] for o in _obs_d8]
+            rospy.loginfo("Static obstacles (algo space): %s",
+                          str([[round(v, 2) for v in o] for o in obs]))
+        else:
+            obs = []
+        start        = list(all_pts[0])
+        goal         = list(all_pts[-1])
+        via_pts      = [list(pt) for pt in all_pts[1:-1]]
+        _webui_shift = shift   # Simpan untuk konversi balik ke D8 ITS frame
+        rospy.loginfo(f"Sumber misi : WEB UI  | shift={shift.tolist()}")
+        rospy.loginfo(f"  start={[round(v,2) for v in start]}, "
+                      f"goal={[round(v,2) for v in goal]}, "
+                      f"via={len(via_pts)} titik, map={map_size}")
+    else:
+        # Default dari sim_params.yaml
+        start   = rospy.get_param('/mission/start',    [1.0,  8.0])
+        _wp_def = rospy.get_param('/mission/waypoint', [25.0, 20.0])
+        goal    = rospy.get_param('/mission/goal',     [48.0, 13.0])
+        map_size = rospy.get_param('/map/size',        [33.0, 50.0])
+        obs_raw  = rospy.get_param('/map/obstacles',   [])
+        obs      = [list(o) for o in obs_raw]
+        via_pts      = [_wp_def]
+        _webui_shift = None   # Tidak ada konversi balik ke D8 ITS
+        rospy.loginfo("Sumber misi : sim_params.yaml")
+
+    rrt_cfg = rospy.get_param('/rrt', {})
+    rrt_p = {
+        'maxIter':   int(rrt_cfg.get('maxIter',  800)),
+        'stepSize':  float(rrt_cfg.get('stepSize', 1.0)),
+        'goalBias':  float(rrt_cfg.get('goalBias', 0.15)),
+        'goalTol':   float(rrt_cfg.get('goalTol',  1.0)),
+        'rewireRad': float(rrt_cfg.get('rewireRad',3.0)),
+    }
+
+    # ── RRT* multi-segment (start → via_pts[0] → ... → goal) ─────
+    all_mission_pts = [start] + via_pts + [goal]
+    rospy.loginfo(f"=== RRT* planning: {len(all_mission_pts)-1} segmen ===")
+    path_segments = []
+    for _si in range(len(all_mission_pts) - 1):
+        _seg_s = all_mission_pts[_si]; _seg_g = all_mission_pts[_si + 1]
+        rospy.loginfo(f"=== RRT* Segmen {_si+1}: {[round(v,2) for v in _seg_s]} → "
+                      f"{[round(v,2) for v in _seg_g]} ===")
+        _seg_path = rrt_star(_seg_s, _seg_g, obs, map_size, rrt_p, margin)
+        path_segments.append(_seg_path if _si == 0 else _seg_path[1:])
+
+    raw_path_all = np.vstack(path_segments)
+    rospy.loginfo("=== Repair -> Shortcut -> Downsample -> Chaikin -> Warp -> G2CBS ===")
+    raw_repaired    = repair_path_obstacles(raw_path_all, obs, margin)
+    raw_shortcut    = shortcut_path(raw_repaired, obs, margin, n_iter=800, max_shortcut_m=8.0)
+    raw_downsampled = downsample_path(raw_shortcut, min_dist=2.5)
+    raw_chaikin     = smooth_path_chaikin(raw_downsampled, iterations=4)
+
+    # Warp Gaussian agar path melewati tepat setiap via-point
+    sigma = 8.0
+    for _vp in via_pts:
+        _idx = np.argmin(np.linalg.norm(raw_chaikin - np.array(_vp), axis=1))
+        _sv  = np.array(_vp) - raw_chaikin[_idx]
+        for i in range(len(raw_chaikin)):
+            _w = math.exp(-((i - _idx)**2) / (2 * sigma**2))
+            raw_chaikin[i] += _sv * _w
+
+    full_path = smooth_path_g2cbs_c2(raw_chaikin, n_per_seg=50)
+
+    path_curv = compute_path_curvature(full_path)
+    _win      = min(500, len(path_curv) // 4)
+    path_curv = np.convolve(np.abs(path_curv), np.ones(_win) / _win, mode='same')
+    n_wp      = len(full_path)
+
+    raw_len    = float(np.sum(np.linalg.norm(np.diff(raw_path_all, axis=0), axis=1)))
+    smooth_len = float(np.sum(np.linalg.norm(np.diff(full_path,    axis=0), axis=1)))
+    rospy.loginfo("=" * 45)
+    rospy.loginfo(f"  Total RRT* raw     : {raw_len:.2f} m")
+    rospy.loginfo(f"  Total G2CBS smooth : {smooth_len:.2f} m")
+    rospy.loginfo(f"  Jumlah titik jalur : {n_wp}")
+    rospy.loginfo("=" * 45)
+
+    def _make_path_msg(pts):
+        msg = Path(); msg.header.frame_id = "map"; msg.header.stamp = rospy.Time.now()
+        for pt in pts:
+            ps = PoseStamped()
+            ps.pose.position.x = float(pt[0]); ps.pose.position.y = float(pt[1])
+            msg.poses.append(ps)
+        return msg
+
+    pub_path.publish(_make_path_msg(full_path))
+    pub_raw.publish(_make_path_msg(raw_path_all))
+
+    # Publish path dalam D8 ITS local coords → web UI (Leaflet map display)
+    # Hanya saat webui mode agar koordinat cocok dengan referensi GPS web UI
+    if _webui_shift is not None:
+        _ws = _webui_shift
+        # Downsample smooth path (G2CBS bisa ribuan titik) agar tidak terlalu besar
+        _fp_disp = downsample_path(full_path, min_dist=0.8)
+        _fp_d8   = [[round(float(pt[0] + float(_ws[0])), 3),
+                     round(float(pt[1] + float(_ws[1])), 3)] for pt in _fp_disp]
+        # Raw RRT* path — jumlahnya sudah sedikit, kirim semua
+        _rp_d8   = [[round(float(pt[0] + float(_ws[0])), 3),
+                     round(float(pt[1] + float(_ws[1])), 3)] for pt in raw_path_all]
+        pub_path_json.publish(String(data=json.dumps(_fp_d8)))
+        pub_raw_json.publish(String(data=json.dumps(_rp_d8)))
+        rospy.loginfo("Path → web UI: smooth=%d pts, raw=%d pts",
+                      len(_fp_d8), len(_rp_d8))
+
+    # Publish junction index (indeks full_path terdekat ke via_pts pertama)
+    if via_pts:
+        _junc_arr = np.linalg.norm(full_path - np.array(via_pts[0]), axis=1)
+        pub_junction.publish(Int32(data=int(np.argmin(_junc_arr))))
+
+    # Inisialisasi dynamics & heading awal
+    dynamics = USVDynamics()
+    # Hitung heading awal dari path (dipakai juga untuk sim_start_offset)
+    look_idx = min(1 + 12, n_wp - 1)
+    dx_init  = full_path[look_idx][0] - full_path[1][0]
+    dy_init  = full_path[look_idx][1] - full_path[1][1]
+    dynamics.state[2] = math.atan2(dy_init, dx_init)
+    # Posisi awal: tepat di WP1, atau di-offset ke belakang untuk melihat gerakan menuju WP1
+    # sim_start_offset hanya berlaku di simulasi (hardware selalu pakai GPS)
+    _sim_offset = float(rospy.get_param('/ctrl/sim_start_offset', 0.0))
+    if not hardware_mode and _sim_offset > 0.0:
+        dynamics.state[0] = float(start[0]) - _sim_offset * math.cos(dynamics.state[2])
+        dynamics.state[1] = float(start[1]) - _sim_offset * math.sin(dynamics.state[2])
+        rospy.loginfo(f"[SIM] Posisi awal {_sim_offset:.1f}m sebelum WP1 → "
+                      f"({dynamics.state[0]:.2f}, {dynamics.state[1]:.2f}), "
+                      f"heading={math.degrees(dynamics.state[2]):.1f}°")
+    else:
+        dynamics.state[0] = float(start[0])
+        dynamics.state[1] = float(start[1])
+
+    # Dynamic obstacles — kosongkan jika pakai web UI waypoints
+    if webui_pts is not None:
+        DYN_OBS = []
+        # Set params untuk rviz_visualizer (konversi ke float agar bisa di-marshal)
+        rospy.set_param('/usv/webui_mode',   True)
+        rospy.set_param('/usv/actual_start', [float(v) for v in start])
+        rospy.set_param('/usv/actual_goal',  [float(v) for v in goal])
+        rospy.set_param('/usv/actual_via',   [[float(v) for v in pt] for pt in via_pts])
+        rospy.set_param('/map/size',         [float(v) for v in map_size])
+        rospy.set_param('/usv/coord_shift',  [float(shift[0]), float(shift[1])])
+        rospy.loginfo("=== WebUI Mode: LMPC dinonaktifkan (RRT* + ILOS + PID tetap aktif) ===")
+        if obs:
+            rospy.loginfo("=== %d Static Obstacle akan dihindari oleh RRT* ===", len(obs))
+
+        # Publish static obstacle markers ke RViz (/usv/static_obstacles)
+        if obs:
+            _obs_ma = MarkerArray()
+            for _oi, _o in enumerate(obs):
+                _m = Marker()
+                _m.header.frame_id = "map"
+                _m.header.stamp    = rospy.Time.now()
+                _m.ns = "webui_static_obs"; _m.id = _oi
+                _m.type = Marker.CYLINDER;  _m.action = Marker.ADD
+                _m.pose.position.x    = float(_o[0])
+                _m.pose.position.y    = float(_o[1])
+                _m.pose.position.z    = 0.15
+                _m.pose.orientation.w = 1.0
+                _m.scale.x = float(_o[2]) * 2
+                _m.scale.y = float(_o[2]) * 2
+                _m.scale.z = 0.3
+                _m.color.r = 1.0; _m.color.g = 0.5
+                _m.color.b = 0.0; _m.color.a = 0.85
+                _obs_ma.markers.append(_m)
+            pub_static_obs.publish(_obs_ma)
+            rospy.loginfo("Published %d obstacle markers → /usv/static_obstacles (RViz)",
+                          len(obs))
+    else:
+        dyn_obs_cfg = rospy.get_param('/dynamic_obstacles', [])
+        DYN_OBS = [
+            {'x0': float(o['x0']), 'y0': float(o['y0']),
+             'r':  float(o['r']),  'vx': float(o['vx']), 'vy': float(o['vy'])}
+            for o in dyn_obs_cfg
+        ]
+        rospy.set_param('/usv/webui_mode', False)
+        rospy.loginfo(f"=== Dynamic Obstacles: {len(DYN_OBS)} ===")
+        for i, o in enumerate(DYN_OBS):
+            rospy.loginfo(f"  Obs{i+1}: pos=({o['x0']},{o['y0']}) v=({o['vx']:.3f},{o['vy']:.3f})")
+
+    lmpc_cfg    = rospy.get_param('/lmpc', {})
+    usv_p       = rospy.get_param('/usv',  {})
+    lmpc_params = dict(lmpc_cfg)
+    for k in ['A2', 'A12', 'A16', 'A18', 'A19']:
+        if usv_p.get(k) is not None:
+            lmpc_params[k] = float(usv_p[k])
+
+    lmpc = LMPCController(lmpc_params)
+    rospy.loginfo(f"=== LMPC Initialized: N={lmpc.N}, Nc={lmpc.Nc}, "
+                  f"d_safe={lmpc.d_safe}m, d_warn={lmpc.d_warn}m ===")
+
+    current_mode  = 'GLOBAL'
+    mode_log_list = []
+    min_dist_obs  = 999.0
+    cte           = 0.0
+    psi_e         = 0.0
+
+    controller = USVController()
+    controller.psi_d_filtered = dynamics.state[2]
+
+    dt             = 0.05
+    rate           = rospy.Rate(1.0 / dt)
+    t              = 0.0
+    wp_idx         = 1
+    in_terminal    = False
+    # Track semua WP: start (WP1) + via_pts (WP2,...) → goal dicatat terpisah
+    # Dengan ini: WP1=start, WP2=via, WP3=goal → sesuai tampilan Web UI & wp_monitor
+    _track_pts     = [list(start)] + [list(pt) for pt in via_pts]
+    _via_track_idx = 0
+    # Track posisi TERDEKAT ke via-point (bukan saat pertama masuk radius)
+    _wp_min = {'inside': False, 'dist': float('inf'),
+               'x': None, 'y': None, 't': None}
+
+    ctrl_cfg    = rospy.get_param('/ctrl', {})
+    WP_RADIUS   = float(ctrl_cfg.get('WP_RADIUS',   2.0))
+    GOAL_TOL    = float(ctrl_cfg.get('GOAL_TOL',    2.0))
+    # GOAL_RADIUS: zona terminal menuju goal (mulai ramp-down kecepatan).
+    # Terpisah dari WP_RADIUS agar via-point detection tidak ikut membesar.
+    # Harus > GOAL_TOL supaya ada ruang ramp-down sebelum berhenti.
+    GOAL_RADIUS = float(ctrl_cfg.get('GOAL_RADIUS', 3.0))
+
+    log_data = []
+    dist_goal = math.hypot(dynamics.state[0] - goal[0], dynamics.state[1] - goal[1])
+
+    if hardware_mode:
+        if _webui_shift is None:
+            rospy.logwarn("[HW Mode] hardware_mode tanpa Web UI waypoints — "
+                          "pastikan koordinat GPS sinkron dengan sim_params!")
+        rospy.loginfo("[HW Mode] Menunggu GPS pertama...")
+        _hw_wait = rospy.Rate(10)
+        _gps_wait_timeout = 3.0    # tunggu maksimal 3 detik (cepat masuk main loop)
+        _gps_wait_start   = time()
+        while not rospy.is_shutdown() and (_gps['x'] is None or _gps['yaw'] is None):
+            if time() - _gps_wait_start > _gps_wait_timeout:
+                rospy.logwarn("[HW Mode] GPS timeout — gunakan posisi dummy (0,0) untuk test")
+                if _gps['x']   is None: _gps['x'] = 0.0
+                if _gps['y']   is None: _gps['y'] = 0.0
+                if _gps['yaw'] is None: _gps['yaw'] = 0.0
+                break
+            _hw_wait.sleep()
+
+        if not rospy.is_shutdown():
+            _sx = _webui_shift[0] if _webui_shift is not None else 0.0
+            _sy = _webui_shift[1] if _webui_shift is not None else 0.0
+            dynamics.state[0] = _gps['x'] - _sx
+            dynamics.state[1] = _gps['y'] - _sy
+            dynamics.state[2] = _gps['yaw']
+            rospy.loginfo(f"[HW Mode] GPS aktif: algo_pos=({dynamics.state[0]:.2f}, "
+                          f"{dynamics.state[1]:.2f}), yaw={math.degrees(dynamics.state[2]):.1f}°")
+
+    rospy.loginfo("=== Memulai Simulasi 4-DOF USV ===")
+
+    while not rospy.is_shutdown():
+        # Cek perintah Stop/Restart dari web UI
+        if _ctrl['restart']:
+            pub_state.publish(String(data='idle'))
+            rospy.signal_shutdown("restart")
+            return
+        if not _ctrl['running']:
+            pub_state.publish(String(data='stopped'))
+            rate.sleep()
+            continue
+
+        if hardware_mode and _gps['x'] is not None and _gps['y'] is not None:
+            _sx = _webui_shift[0] if _webui_shift is not None else 0.0
+            _sy = _webui_shift[1] if _webui_shift is not None else 0.0
+            dynamics.state[0] = _gps['x'] - _sx
+            dynamics.state[1] = _gps['y'] - _sy
+        if hardware_mode and _gps['yaw'] is not None:
+            dynamics.state[2] = _gps['yaw']
+
+        state = dynamics.state
+        x, y, psi, phi, u, v, r, p = state
+
+        MAX_SIM_TIME = float(ctrl_cfg.get('max_sim_time', 70.0))
+        if t >= MAX_SIM_TIME:
+            rospy.logwarn(f">>> TIMEOUT {MAX_SIM_TIME:.0f}s pada t={t:.1f}s | "
+                          f"pos=({x:.1f},{y:.1f}) | dist_goal={dist_goal:.2f}m")
+            if hardware_mode:
+                pub_cmd.publish(Twist())  # kirim stop sebelum shutdown
+            dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
+            pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
+                                   theta=dynamics.state[2]))
+            if not hardware_mode:
+                save_and_plot_results(log_data)
+            rospy.signal_shutdown("Timeout")
+            break
+
+        dist_goal = math.hypot(x - goal[0], y - goal[1])
+        if dist_goal < GOAL_TOL:
+            rospy.loginfo(f">>> GOAL TERCAPAI pada t = {t:.1f}s")
+            _shift_g = _webui_shift if _webui_shift is not None else np.array([0.0, 0.0])
+            _tgt_gx  = round(float(goal[0] + _shift_g[0]), 3)
+            _tgt_gy  = round(float(goal[1] + _shift_g[1]), 3)
+            _act_gx  = round(float(x + _shift_g[0]), 3)
+            _act_gy  = round(float(y + _shift_g[1]), 3)
+            pub_wp_reach.publish(String(data=json.dumps({
+                'wp_index':    len(via_pts) + 2,   # +2 karena start (WP1) ikut dihitung
+                'method':      'normal',            # goal selalu "normal" — masuk GOAL_TOL
+                'target_x':    _tgt_gx,
+                'target_y':    _tgt_gy,
+                'actual_x':    _act_gx,
+                'actual_y':    _act_gy,
+                'error_x':     round(_act_gx - _tgt_gx, 3),
+                'error_y':     round(_act_gy - _tgt_gy, 3),
+                'error_dist':  round(float(dist_goal), 3),
+                'elapsed_time': round(float(t), 1),
+                'timestamp':   rospy.Time.now().to_sec(),
+            })))
+            if hardware_mode:
+                pub_cmd.publish(Twist())  # kirim stop (speed=0) sebelum shutdown
+            dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
+            pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
+                                   theta=dynamics.state[2]))
+            if not hardware_mode:
+                save_and_plot_results(log_data)
+            rospy.signal_shutdown("Selesai")
+            break
+
+        # Tracking semua via-point — catat posisi TERDEKAT (minimum distance)
+        # Mendukung 2 mode deteksi:
+        #   [normal] kapal masuk zona WP_RADIUS lalu keluar → catat titik terdekat
+        #   [bypass] kapal lebih dekat ke WP berikutnya → WP ini otomatis dilewati
+        #            (terjadi jika kapal mulai jauh dari WP1, atau path deviation besar)
+        _shift = _webui_shift if _webui_shift is not None else np.array([0.0, 0.0])
+        while _via_track_idx < len(_track_pts):
+            _cur_via = _track_pts[_via_track_idx]
+            dist_wp  = math.hypot(x - _cur_via[0], y - _cur_via[1])
+
+            # Selalu update posisi terdekat yang pernah dicapai
+            if dist_wp < _wp_min['dist']:
+                _wp_min.update({'dist': dist_wp, 'x': x, 'y': y, 't': t})
+
+            if dist_wp < WP_RADIUS:
+                if not _wp_min['inside']:
+                    # Pertama masuk radius: reset controller untuk segmen berikutnya
+                    _wp_min['inside'] = True
+                    controller.beta_hat = 0.0
+                    controller.eInt_psi = 0.0
+                    controller.eInt_u   = 0.0
+
+            # Deteksi: normal (masuk+keluar zona) atau bypass (sudah lebih dekat ke WP berikutnya)
+            _nxt_idx  = _via_track_idx + 1
+            _nxt_pt   = _track_pts[_nxt_idx] if _nxt_idx < len(_track_pts) else goal
+            _dist_nxt = math.hypot(x - _nxt_pt[0], y - _nxt_pt[1])
+
+            _normal_exit = _wp_min['inside'] and dist_wp > _wp_min['dist'] + 0.3
+            _bypass      = (not _wp_min['inside']) and (_dist_nxt < dist_wp)
+
+            if _normal_exit or _bypass:
+                _bx = _wp_min['x']; _by = _wp_min['y']
+                _bd = _wp_min['dist']; _bt = _wp_min['t']
+                _label = "bypass" if _bypass else "normal"
+                rospy.loginfo(f">>> WP {_via_track_idx+1}/{len(_track_pts)} "
+                              f"[{_label}] t={_bt:.1f}s dist_min={_bd:.3f}m")
+                _tgt_d8x = round(float(_cur_via[0] + _shift[0]), 3)
+                _tgt_d8y = round(float(_cur_via[1] + _shift[1]), 3)
+                _act_d8x = round(float(_bx + _shift[0]), 3)
+                _act_d8y = round(float(_by + _shift[1]), 3)
+                pub_wp_reach.publish(String(data=json.dumps({
+                    'wp_index':    _via_track_idx + 1,
+                    'method':      _label,   # "normal" = masuk zona, "bypass" = dilewati
+                    'target_x':    _tgt_d8x,
+                    'target_y':    _tgt_d8y,
+                    'actual_x':    _act_d8x,
+                    'actual_y':    _act_d8y,
+                    'error_x':     round(_act_d8x - _tgt_d8x, 3),
+                    'error_y':     round(_act_d8y - _tgt_d8y, 3),
+                    'error_dist':  round(float(_bd), 3),
+                    'elapsed_time': round(float(_bt), 1),
+                    'timestamp':   rospy.Time.now().to_sec(),
+                })))
+                _via_track_idx += 1
+                _wp_min = {'inside': False, 'dist': float('inf'),
+                           'x': None, 'y': None, 't': None}
+            else:
+                break  # masih tracking WP ini, tunggu iterasi berikutnya
+
+        search_end = min(wp_idx + 100, n_wp)
+        dists_near = [math.hypot(full_path[i][0]-x, full_path[i][1]-y)
+                      for i in range(wp_idx, search_end)]
+        new_idx    = wp_idx + int(np.argmin(dists_near))
+        if new_idx >= wp_idx:
+            wp_idx = new_idx
+
+        curv_now  = abs(path_curv[min(wp_idx, len(path_curv)-1)])
+        lookahead = max(2.0, 2.5 - 3.0 * curv_now)
+        idx_next  = wp_idx
+        for i in range(wp_idx, n_wp):
+            if math.hypot(full_path[i][0]-x, full_path[i][1]-y) >= lookahead:
+                idx_next = i; break
+        if idx_next == wp_idx:
+            idx_next = min(wp_idx + 30, n_wp - 1)
+
+        wp_prev = full_path[wp_idx]
+        wp_next = full_path[idx_next]
+
+        # U0_target: pakai speed dari slider web UI jika ada, fallback ke sim_params
+        _U0_cfg     = float(ctrl_cfg.get('U0_target',       0.5))
+        U0_target   = (_ctrl['speed'] if _ctrl['speed'] is not None else _U0_cfg)
+        curv_thresh = float(ctrl_cfg.get('U0_curv_thresh', 0.08))
+        # curv_speed skala proporsional dengan U0_target (jaga rasio dari sim_params)
+        _U0_curv_base = float(ctrl_cfg.get('U0_curv_speed', 0.35))
+        _U0_base      = max(float(ctrl_cfg.get('U0_target',  0.5)), 0.01)
+        curv_speed    = max(0.05, U0_target * (_U0_curv_base / _U0_base))
+        curv_end    = min(wp_idx + 120, n_wp)
+        future_curv = float(np.max(np.abs(path_curv[wp_idx:curv_end]))) \
+                      if wp_idx < curv_end else 0.0
+
+        if dist_goal < GOAL_RADIUS and not in_terminal:
+            in_terminal = True
+            controller.beta_hat = 0.0
+            controller.eInt_psi = 0.0
+            controller.eInt_u   = 0.0
+
+        if dist_goal < GOAL_TOL:
+            target_U0 = 0.0
+            controller.eInt_u = 0.0
+        elif in_terminal:
+            # Ramp-down: kecepatan turun dari GOAL_RADIUS (mulai) ke GOAL_TOL (berhenti)
+            target_U0 = max(0.0, U0_target * math.sqrt(
+                max(0.0, dist_goal - GOAL_TOL) / max(1e-3, GOAL_RADIUS)))
+        elif dist_goal < 10.0:
+            target_U0 = max(0.0, U0_target * math.sqrt(
+                max(0.0, dist_goal - GOAL_TOL) / 10.0))
+        elif future_curv > curv_thresh:
+            target_U0 = curv_speed
+        else:
+            target_U0 = U0_target
+
+        # ── LMPC + ILOS ────────────────────────────────────────────
+        obs_now = get_obstacle_states(DYN_OBS, t)
+        obs_status, min_dist_obs = lmpc.check_obstacles(state, obs_now)
+
+        lmpc_should_activate = (
+            _webui_shift is None   # LMPC hanya aktif di mode sim_params (bukan web UI)
+            and t > 4.0
+            and dist_goal > float(ctrl_cfg.get('GOAL_TOL', 1.5)) * 2
+            and (
+                obs_status in ['WARN', 'CRITICAL']
+                or (current_mode != 'GLOBAL' and min_dist_obs < lmpc.d_exit)
+            )
+        )
+
+        psi_lmpc = None
+        TX_lmpc  = None
+
+        if lmpc_should_activate:
+            static_obs_for_lmpc = [
+                (float(o[0]), float(o[1]), float(o[2]), 0.0, 0.0) for o in obs
+            ]
+            Tcmd_lmpc, lmpc_mode, lmpc_info = lmpc.solve(
+                state      = state,
+                wp_prev    = wp_prev,
+                wp_next    = wp_next,
+                obstacles  = obs_now,
+                target_u   = target_U0,
+                full_path  = full_path,
+                wp_idx     = wp_idx,
+                dist_goal  = dist_goal,
+                static_obs = static_obs_for_lmpc,
+            )
+            if Tcmd_lmpc is not None:
+                psi_lmpc = lmpc_info.get('psi_opt')
+                TX_lmpc  = float(Tcmd_lmpc[0])
+                if 'ref_traj' in lmpc_info and 'opt_traj' in lmpc_info:
+                    pub_local_ref.publish(_make_path_msg(lmpc_info['ref_traj']))
+                    pub_local_opt.publish(_make_path_msg(lmpc_info['opt_traj']))
+                if len(mode_log_list) == 0 or mode_log_list[-1][1] != lmpc_mode:
+                    mode_log_list.append((t, lmpc_mode, min_dist_obs))
+                    side_str = lmpc_info.get('avoid_side', 'N/A')
+                    if lmpc_mode == 'LMPC_AVOID':
+                        rospy.logwarn(
+                            f"[t={t:.1f}s] HINDARI | sisi={side_str} | "
+                            f"obs_dist={min_dist_obs:.2f}m")
+                    elif lmpc_mode == 'LMPC_RETURN':
+                        rospy.loginfo(
+                            f"[t={t:.1f}s] RETURN ke jalur | "
+                            f"obs_dist={min_dist_obs:.2f}m")
+
+        if psi_lmpc is not None:
+            controller.psi_d_filtered = float(psi_lmpc)
+            if lmpc_mode == 'LMPC_AVOID':
+                controller.filt_r = 0.0
+
+        Tcmd, cte, psi_e, psi_d = controller.compute_control(
+            state, wp_prev, wp_next, dt, t, dist_goal, target_U0,
+            lmpc_mode=current_mode)
+
+        if TX_lmpc is not None:
+            Tcmd[0]      = float(np.clip(TX_lmpc, lmpc.TX_min, lmpc._TX_SOLVER_MAX))
+            current_mode = lmpc_mode
+        else:
+            prev_mode    = current_mode
+            current_mode = 'GLOBAL'
+            if prev_mode != 'GLOBAL':
+                lmpc.reset()
+                controller.eInt_psi *= 0.3
+                controller.filt_r = 0.0
+                _psi_path = math.atan2(
+                    float(wp_next[1]) - float(wp_prev[1]),
+                    float(wp_next[0]) - float(wp_prev[0]))
+                _psi_now  = float(state[2])
+                _delta    = (_psi_path - _psi_now + math.pi) % (2*math.pi) - math.pi
+                _psi_reset = _psi_now + float(np.clip(_delta, -math.radians(15), math.radians(15)))
+                controller.psi_d_filtered = _psi_reset
+                mode_log_list.append((t, 'GLOBAL', min_dist_obs))
+                rospy.loginfo(
+                    f"[t={t:.1f}s] KEMBALI KE GLOBAL | obs_dist={min_dist_obs:.2f}m")
+
+        if hardware_mode:
+            # ── Normalisasi sebelum dikirim ke differential_control ──
+            # percent_to_pwm() mengharapkan 0.0–1.0, bukan m/s
+            U0_MAX     = float(ctrl_cfg.get('U0_max', 1.5))   # m/s max kapal
+            speed_norm = float(np.clip(target_U0 / U0_MAX, 0.0, 1.0))
+
+            # Rudder menggunakan psi_e (heading error, radians), BUKAN Tcmd[3]=TK (torsi roll)
+            # Skala: error max ±20° → defleksi rudder max ±40°
+            PSI_E_MAX    = math.radians(20.0)   # batas clamp error heading dari controller
+            RUDDER_MAX   = math.radians(float(ctrl_cfg.get('rudder_max_deg', 40.0)))
+            rudder_angle = float(np.clip(psi_e, -PSI_E_MAX, PSI_E_MAX)) \
+                           * (RUDDER_MAX / PSI_E_MAX)
+
+            # Auto-timeout obstacle flag: jika sudah >2 detik tidak ada deteksi baru,
+            # anggap obstacle sudah lewat dan path_planning kembali aktif.
+            # Ini mencegah path_planning stuck-pause jika pesan False dari YOLO hilang/terlambat.
+            _OBS_TIMEOUT = 2.0
+            if _obstacle['detected'] and (time() - _obstacle['last_seen']) > _OBS_TIMEOUT:
+                _obstacle['detected'] = False
+                rospy.loginfo("[HW Mode] Obstacle timeout %.1fs — path_planning resume",
+                              _OBS_TIMEOUT)
+
+            # Jika obstacle terdeteksi → JANGAN publish, biarkan obstacle_avoidance.py
+            # yang mengambil kendali via topik yang sama (/autonomy/pathfollowing).
+            if _obstacle['detected']:
+                pass   # obstacle_avoidance.py sedang aktif, path_planning diam dulu
+            else:
+                cmd_msg = Twist()
+                cmd_msg.linear.x  = speed_norm    # 0.0–1.0 (persentase kecepatan)
+                cmd_msg.angular.z = rudder_angle  # radians, ±RUDDER_MAX (sudut kemudi fisik)
+                pub_cmd.publish(cmd_msg)
+        else:
+            dynamics.step(Tcmd, dt)
+
+            U_MAX_HARD = 1.0
+            if dynamics.state[4] > U_MAX_HARD:
+                dynamics.state[4] = U_MAX_HARD
+
+            PHI_CLAMP = math.radians(20)
+            if abs(dynamics.state[3]) > PHI_CLAMP:
+                dynamics.state[3] = math.copysign(PHI_CLAMP, dynamics.state[3])
+                dynamics.state[7] *= 0.5
+
+        # Log posisi setiap 5 detik sepanjang simulasi
+        # Frame: GPS-local space (sama dengan Web UI) jika webui_mode, else algorithm space
+        if _webui_shift is not None:
+            _xl = x + float(_webui_shift[0])
+            _yl = y + float(_webui_shift[1])
+        else:
+            _xl, _yl = x, y
+        rospy.loginfo_throttle(5.0, f"[POS] t={t:.1f}s x={_xl:.2f} y={_yl:.2f} "
+                                    f"dist_goal={dist_goal:.2f}m")
+        log_data.append([
+            t,
+            math.degrees(psi),
+            math.degrees(psi_e),
+            cte,
+            u, v,
+            math.degrees(r),
+            Tcmd[2],
+            math.degrees(phi),
+            math.degrees(p),
+            current_mode,
+            min_dist_obs,
+        ])
+
+        pub_pose.publish(Pose2D(x=dynamics.state[0],
+                                y=dynamics.state[1],
+                                theta=dynamics.state[2]))
+
+        # Publish posisi ke web UI (simulasi saja; hardware pakai boat_tf.py)
+        if not hardware_mode and _webui_shift is not None:
+            _d8x = dynamics.state[0] + _webui_shift[0]
+            _d8y = dynamics.state[1] + _webui_shift[1]
+            pub_tf_pose.publish(Point(x=_d8x, y=_d8y, z=0.0))
+            pub_tf_yaw.publish(Float64(data=float(dynamics.state[2])))
+
+        # Publish telemetry simulasi → NavigationMonitor web UI (Record Data bisa bekerja)
+        # Di hardware, monitoring_publisher.py yang handle pakai data MAVROS asli
+        # Publish CTE ke topik dedicated — dipakai oleh Web UI (simulasi & hardware)
+        pub_cte.publish(Float64(data=float(cte)))
+
+        if not hardware_mode:
+            _tel = {
+                'sog':          round(float(u),                        2),
+                'cog':          round(float(math.degrees(psi)) % 360,  1),
+                'heading':      round(float(math.degrees(psi)) % 360,  1),
+                'ground_speed': round(float(math.hypot(u, v)),         2),
+                'surge':        round(float(u),                        3),  # kecepatan maju (body frame)
+                'sway':         round(float(v),                        3),  # kecepatan samping (body frame)
+                'cte':          round(float(cte),                      3),  # cross-track error (m)
+                'roll':         round(float(math.degrees(phi)),        1),
+                'pitch':        0.0,
+                'yaw':          round(float(math.degrees(psi)),        1),
+            }
+            pub_telemetry.publish(String(data=json.dumps(_tel)))
+
+        # Publish jarak ke WP saat ini yang sedang dikejar
+        # _track_pts = [start, via...], _via_track_idx: WP1→WP2→... lalu goal
+        if _via_track_idx < len(_track_pts):
+            _tgt_wp = _track_pts[_via_track_idx]
+        else:
+            _tgt_wp = goal
+        pub_dist.publish(Float64(data=math.hypot(x - _tgt_wp[0], y - _tgt_wp[1])))
+
+        publish_dynamic_obstacles(pub_dyn_obs, DYN_OBS, t)
+        t += dt
+        rate.sleep()
+
+
+if __name__ == '__main__':
+    try:
+        main_ros_loop()
+    except rospy.ROSInterruptException:
+        pass
