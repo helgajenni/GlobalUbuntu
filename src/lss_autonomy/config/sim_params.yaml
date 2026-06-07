@@ -17,7 +17,7 @@ mission:
   waypoint: [25.0, 20.0]
   goal:     [48.0, 13.0]
 
-safety_margin:  1.5   # lebih besar dari display_margin=1.0 → path jelas di luar lingkaran visual
+safety_margin:  1.5   # exclusion zone = obs_radius + margin = 0.25 + 1.5 = 1.75m dari pusat obs
 display_margin: 1.0
 
 # ── USV Physical Model (Taylor 4-DOF, Identifikasi Baru) ─────────
@@ -86,14 +86,18 @@ ctrl:
   dt: 0.05
 
   # ILOS Guidance
-  # Delta: lookahead distance. Aturan: ~10-15% dari panjang segmen terpendek.
-  # Simulasi (path panjang ~30m/segmen): Delta 4.0 oke
-  # Hardware D8 ITS (path pendek ~9-10m/segmen): Delta 1.5 lebih stabil
-  ILOS_Delta: 1.5
+  # Delta : lookahead distance (m). Makin besar → koreksi heading makin halus.
+  #         Terlalu kecil (1.5) → koreksi agresif 33° saat CTE=2m → overshoot WP.
+  #         Hardware D8 ITS: 2.5 → koreksi max ~22° saat CTE=2m → lebih smooth.
+  # gamma : efek integral sideslip ke heading. 0.3 cukup untuk kompensasi drift angin.
+  # kappa : laju update beta_hat (sideslip estimator). 0.3 sudah stabil.
+  # alpha_psi: filter low-pass heading referensi (0–1). Makin kecil → makin halus.
+  #            0.15 terlalu cepat di GPS noise → heading lompat-lompat → CTE besar.
+  #            0.10 → transisi heading ~2× lebih halus, yaw rate lebih terkontrol.
+  ILOS_Delta: 3.0
   ILOS_gamma: 0.3
   ILOS_kappa: 0.3
-  # alpha_psi: filter heading referensi. 0.15 (lebih cepat dari 0.1) agar cepat ikuti kurva
-  alpha_psi:  0.15
+  alpha_psi:  0.10
 
   # Surge PID
   Ku_p:  55.0
@@ -130,8 +134,10 @@ ctrl:
   # U0_max   : kecepatan maksimum kapal (m/s) — dipakai untuk normalisasi ke PWM.
   # SIMULASI : U0_target 0.9 (< 1.085 m/s agar yaw damping tetap positif)
   # HARDWARE : U0_target 0.5 → aman untuk test lapangan pertama
-  U0_target:      0.5    # m/s — kecepatan target saat hardware test
-  U0_max:         1.5    # m/s — kecepatan max kapal (untuk normalisasi PWM)
+  U0_target:      0.9    # m/s — simulasi (hardware: override via web UI slider)
+  U0_max:         1.0    # m/s — cap kecepatan hardware. Samakan dengan ~max_speed_mps
+                         # di differential_control (default 1.0). Naikkan jika kapal
+                         # butuh lebih dari 1 m/s; turunkan untuk lebih konservatif.
   U0_curv_thresh: 0.08   # deteksi tikungan lebih awal
   U0_curv_speed:  0.35   # lebih lambat di tikungan (proporsional dengan U0_target baru)
   alpha_u:        0.25   # lebih halus filter surge
@@ -228,6 +234,15 @@ lmpc:
 # ── Dynamic Obstacles ─────────────────────────────────────────────────────
 # Definisi obstacle untuk simulasi
 # Digunakan oleh path_planning.py untuk inisialisasi DYN_OBS
+# ── Mode Pengujian Dynamic Obstacle ──────────────────────────────────────────
+# auto_dyn_obs: true  → obstacle dihitung otomatis dari path RRT* (cocok untuk
+#               berbagai konfigurasi WP, collision course terjamin)
+#             false → pakai posisi manual di bawah (dynamic_obstacles)
+# lmpc_disable: true  → LMPC dinonaktifkan (untuk verifikasi: USV menabrak tanpa LMPC)
+#             false → LMPC aktif normal
+auto_dyn_obs: true
+lmpc_disable: false
+
 dynamic_obstacles:
   - x0: 13.75
     y0: 5.5

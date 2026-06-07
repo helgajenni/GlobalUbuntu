@@ -53,6 +53,9 @@ class TelemetryPublisher:
         # CTE dari path_planning.py
         self.cte = 0.0
 
+        # Mode navigasi dari path_planning.py (GLOBAL / LMPC_AVOID / LMPC_RETURN)
+        self.nav_mode = 'GLOBAL'
+
         # ----- Publisher -----
         self.pub = rospy.Publisher(
             '/telemetry/nav_status', String, queue_size=10)
@@ -82,6 +85,24 @@ class TelemetryPublisher:
 
         # CTE dari path_planning.py (dihitung di sana, di-publish ke /usv/cte)
         rospy.Subscriber('/usv/cte', Float64, self.cte_cb)
+
+        # Mode navigasi dari path_planning.py (GLOBAL / LMPC_AVOID / LMPC_RETURN)
+        rospy.Subscriber('/autonomy/mission_manager/mode', String, self.mode_cb)
+
+        # Sumber posisi: GPS / DR / DR_uncertain
+        self.pos_source = 'GPS'
+        rospy.Subscriber('/usv/pos_source', String, self.pos_source_cb)
+
+        # Data kontroler dari path_planning.py (hardware mode)
+        # psi_d, psi_e, rudder_deg, target_v, goal_dist, obs_dist, dr_active
+        self.psi_d_deg  = 0.0
+        self.psi_e_deg  = 0.0
+        self.rudder_deg = 0.0
+        self.target_v   = 0.0
+        self.goal_dist  = 0.0
+        self.obs_dist   = 999.0
+        self.dr_active  = False
+        rospy.Subscriber('/usv/ctrl_state', String, self.ctrl_state_cb)
 
         # Publish at 10 Hz
         self.rate = rospy.get_param('~rate', 10)
@@ -139,6 +160,28 @@ class TelemetryPublisher:
         """CTE dari path_planning.py."""
         self.cte = msg.data
 
+    def mode_cb(self, msg):
+        """Mode navigasi dari path_planning.py (GLOBAL/LMPC_AVOID/LMPC_RETURN)."""
+        self.nav_mode = msg.data
+
+    def pos_source_cb(self, msg):
+        """Sumber posisi: GPS / DR / DR_uncertain."""
+        self.pos_source = msg.data
+
+    def ctrl_state_cb(self, msg):
+        """Data kontroler dari path_planning.py: psi_d, psi_e, rudder, dll."""
+        try:
+            d = json.loads(msg.data)
+            self.psi_d_deg  = d.get('psi_d_deg',  0.0)
+            self.psi_e_deg  = d.get('psi_e_deg',  0.0)
+            self.rudder_deg = d.get('rudder_deg', 0.0)
+            self.target_v   = d.get('target_v',   0.0)
+            self.goal_dist  = d.get('goal_dist',  0.0)
+            self.obs_dist   = d.get('obs_dist',   999.0)
+            self.dr_active  = d.get('dr_active',  False)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ #
     #  Helpers                                                            #
     # ------------------------------------------------------------------ #
@@ -181,16 +224,26 @@ class TelemetryPublisher:
         sway  = -self.vel_north * math.sin(h_rad) + self.vel_east * math.cos(h_rad)
 
         data = {
-            'sog': round(self.sog, 2),
-            'cog': round(self.cog, 1),
-            'heading': round(self.heading, 1),
+            'sog':          round(self.sog, 2),
+            'cog':          round(self.cog, 1),
+            'heading':      round(self.heading, 1),
             'ground_speed': round(gs, 2),
-            'surge': round(surge, 3),
-            'sway': round(sway, 3),
-            'cte': round(self.cte, 3),
-            'roll': round(self.roll, 1),
-            'pitch': round(self.pitch, 1),
-            'yaw': round(self.yaw, 1),
+            'surge':        round(surge, 3),
+            'sway':         round(sway, 3),
+            'cte':          round(self.cte, 3),
+            'roll':         round(self.roll, 1),
+            'pitch':        round(self.pitch, 1),
+            'yaw':          round(self.yaw, 1),
+            'mode':         self.nav_mode,      # GLOBAL / LMPC_AVOID / LMPC_RETURN
+            'pos_source':   self.pos_source,    # GPS / DR / DR_uncertain
+            # Data kontroler dari path_planning.py via /usv/ctrl_state
+            'psi_d_deg':    self.psi_d_deg,     # desired heading ILOS (°)
+            'psi_e_deg':    self.psi_e_deg,     # heading error (°), wrap ±180°
+            'rudder_deg':   self.rudder_deg,    # perintah kemudi (°), maks ±40°
+            'target_v':     self.target_v,      # target kecepatan (m/s)
+            'goal_dist':    round(self.goal_dist, 2),  # jarak ke WP target (m)
+            'obs_dist':     self.obs_dist,      # jarak ke obstacle terdekat (m)
+            'dr_active':    self.dr_active,     # dead reckoning aktif
         }
 
         msg = String()

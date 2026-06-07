@@ -41,7 +41,8 @@
         - Mempublikasikan WP reached dan distance ke topic mission_manager
         (mission_control.py tidak digunakan — path_planning.py menggantikan seluruh fungsinya)
     -->
-    <node pkg="lss_autonomy" type="path_planning.py" name="usv_core_node" output="screen">
+    <node pkg="lss_autonomy" type="path_planning.py" name="usv_core_node" output="screen"
+          respawn="true" respawn_delay="1.0">
         <param name="auto_start"    value="false" />
         <param name="hardware_mode" value="false" />
     </node>
