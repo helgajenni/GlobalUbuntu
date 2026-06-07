@@ -17,7 +17,7 @@ mission:
   waypoint: [25.0, 20.0]
   goal:     [48.0, 13.0]
 
-safety_margin:  1.5   # exclusion zone = obs_radius + margin = 0.25 + 1.5 = 1.75m dari pusat obs
+safety_margin:  2.0   # exclusion zone = obs_radius + margin = 0.25 + 2.0 = 2.25m dari pusat obs
 display_margin: 1.0
 
 # ── USV Physical Model (Taylor 4-DOF, Identifikasi Baru) ─────────
@@ -94,7 +94,7 @@ ctrl:
   # alpha_psi: filter low-pass heading referensi (0–1). Makin kecil → makin halus.
   #            0.15 terlalu cepat di GPS noise → heading lompat-lompat → CTE besar.
   #            0.10 → transisi heading ~2× lebih halus, yaw rate lebih terkontrol.
-  ILOS_Delta: 3.0
+  ILOS_Delta: 2.5
   ILOS_gamma: 0.3
   ILOS_kappa: 0.3
   alpha_psi:  0.10

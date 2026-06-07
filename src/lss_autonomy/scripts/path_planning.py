@@ -179,21 +179,15 @@ def is_collision_free(p1, p2, obs, margin):
     return True
 
 
-def shortcut_path(path, obs, margin, n_iter=600, max_shortcut_m=15.0, fixed_idx=None):
+def shortcut_path(path, obs, margin, n_iter=600, max_shortcut_m=15.0):
     path = list(path)
-    protected = set(fixed_idx) if fixed_idx else set()
     for _ in range(n_iter):
         if len(path) < 3: break
         i = random.randint(0, len(path) - 3)
         j = random.randint(i + 2, min(i + 20, len(path) - 1))
-        if protected.intersection(range(i + 1, j)):
-            continue
         dist_ij = np.linalg.norm(np.array(path[j]) - np.array(path[i]))
         if dist_ij <= max_shortcut_m and is_collision_free(
                 np.array(path[i]), np.array(path[j]), obs, margin):
-            removed = j - i - 1
-            protected = {p if p <= i else p - removed
-                         for p in protected if p < i + 1 or p >= j}
             path = path[:i+1] + path[j:]
     return np.array(path)
 
@@ -523,7 +517,6 @@ def main_ros_loop():
     pub_static_obs = rospy.Publisher('/usv/static_obstacles',  MarkerArray, queue_size=1, latch=True)
     pub_telemetry  = rospy.Publisher('/telemetry/nav_status',  String,      queue_size=10)
     pub_cte        = rospy.Publisher('/usv/cte',              Float64,     queue_size=10)
-    pub_ctrl_state = rospy.Publisher('/usv/ctrl_state',        String,      queue_size=10)
     pub_path_json  = rospy.Publisher('/usv/planned_path_json', String,      queue_size=1, latch=True)
     pub_raw_json   = rospy.Publisher('/usv/raw_path_json',     String,      queue_size=1, latch=True)
     pub_dyn_obs_json = rospy.Publisher('/usv/dyn_obs_json',   String,      queue_size=1)
@@ -549,7 +542,6 @@ def main_ros_loop():
         elif cmd == 'stop':
             _ctrl['running'] = False
             pub_state.publish(String(data='stopped'))
-            pub_cmd.publish(Twist())   # hentikan motor seketika dari state apapun
             rospy.loginfo("[WebUI] STOP → simulasi dihentikan")
         elif cmd == 'restart':
             _ctrl['running'] = False
@@ -726,60 +718,38 @@ def main_ros_loop():
         'rewireRad': float(rrt_cfg.get('rewireRad',3.0)),
     }
 
-    # ── RRT* multi-segment: tiap segmen di-smooth independen ─────────
-    # Chaikin + G2CBS keduanya mempertahankan endpoint persis → path dijamin
-    # melewati tepat setiap WP tanpa perlu warp atau snap tambahan.
+    # ── RRT* multi-segment (start → via_pts[0] → ... → goal) ─────
     all_mission_pts = [start] + via_pts + [goal]
     rospy.loginfo(f"=== RRT* planning: {len(all_mission_pts)-1} segmen ===")
-
-    raw_seg_list        = []
-    smooth_seg_list     = []   # untuk navigasi (tanpa titik pertama pada seg 1+)
-    full_smooth_segs    = []   # segmen penuh termasuk endpoint (untuk display)
-
+    path_segments = []
     for _si in range(len(all_mission_pts) - 1):
-        _seg_s = all_mission_pts[_si]
-        _seg_g = all_mission_pts[_si + 1]
+        _seg_s = all_mission_pts[_si]; _seg_g = all_mission_pts[_si + 1]
         rospy.loginfo(f"=== RRT* Segmen {_si+1}: {[round(v,2) for v in _seg_s]} → "
                       f"{[round(v,2) for v in _seg_g]} ===")
-        _seg_raw = rrt_star(_seg_s, _seg_g, obs, map_size, rrt_p, margin)
-        raw_seg_list.append(_seg_raw if _si == 0 else _seg_raw[1:])
+        _seg_path = rrt_star(_seg_s, _seg_g, obs, map_size, rrt_p, margin)
+        path_segments.append(_seg_path if _si == 0 else _seg_path[1:])
 
-        rospy.loginfo(f"  Repair → Shortcut → Downsample → Chaikin → G2CBS (segmen {_si+1})")
-        _rep  = repair_path_obstacles(_seg_raw, obs, margin)
-        _sc   = shortcut_path(_rep, obs, margin, n_iter=800, max_shortcut_m=8.0)
-        _down = downsample_path(_sc, min_dist=2.5)
-        if len(_down) < 4:
-            _slen = float(np.linalg.norm(np.array(_seg_g) - np.array(_seg_s)))
-            _n    = max(6, int(_slen / 1.0) + 2)
-            _down = np.linspace(np.array(_seg_s, dtype=float),
-                                np.array(_seg_g, dtype=float), _n)
-        _chai = smooth_path_chaikin(_down, iterations=4)
-        _sm   = smooth_path_g2cbs_c2(_chai, n_per_seg=50)
-        _sm   = repair_path_obstacles(_sm, obs, margin * 0.7)
+    raw_path_all = np.vstack(path_segments)
+    rospy.loginfo("=== Repair -> Shortcut -> Downsample -> Chaikin -> Warp -> G2CBS ===")
+    raw_repaired    = repair_path_obstacles(raw_path_all, obs, margin)
+    raw_shortcut    = shortcut_path(raw_repaired, obs, margin, n_iter=800, max_shortcut_m=8.0)
+    raw_downsampled = downsample_path(raw_shortcut, min_dist=2.5)
+    raw_chaikin     = smooth_path_chaikin(raw_downsampled, iterations=4)
 
-        # Paksa endpoint tepat di WP (repair bisa sedikit menggeser)
-        _sm[0]  = np.array(_seg_s, dtype=float)
-        _sm[-1] = np.array(_seg_g, dtype=float)
-        full_smooth_segs.append(_sm)                             # simpan penuh untuk display
-        smooth_seg_list.append(_sm if _si == 0 else _sm[1:])
-
-    raw_path_all = np.vstack(raw_seg_list)
-    full_path    = np.vstack(smooth_seg_list)
-
-    # Downsample ke 0.3m → ~100-200 titik; lalu Chaikin 2x untuk haluskan kink di junction
-    # Urutan ini penting: downsample dulu agar Chaikin tidak meledak ke 99K titik
-    full_path = downsample_path(full_path, min_dist=0.3)
-    _fp_start = full_path[0].copy()
-    _fp_end   = full_path[-1].copy()
-    full_path = smooth_path_chaikin(full_path, iterations=2)
-    full_path[0]  = _fp_start
-    full_path[-1] = _fp_end
-
-    # Repair final pada sambungan antar segmen, lalu snap via-point kembali
-    full_path = repair_path_obstacles(full_path, obs, margin * 0.7)
+    # Warp Gaussian agar path melewati tepat setiap via-point
+    sigma = 8.0
     for _vp in via_pts:
-        _vp_arr = np.array(_vp, dtype=float)
-        full_path[int(np.argmin(np.linalg.norm(full_path - _vp_arr, axis=1)))] = _vp_arr
+        _idx = np.argmin(np.linalg.norm(raw_chaikin - np.array(_vp), axis=1))
+        _sv  = np.array(_vp) - raw_chaikin[_idx]
+        for i in range(len(raw_chaikin)):
+            _w = math.exp(-((i - _idx)**2) / (2 * sigma**2))
+            raw_chaikin[i] += _sv * _w
+
+    full_path = smooth_path_g2cbs_c2(raw_chaikin, n_per_seg=50)
+
+    # G2CBS bisa cutting corner masuk ke exclusion zone → repair ulang dengan margin lebih kecil
+    # (0.7× margin) agar smooth path tetap aman tanpa terlalu memaksakan kelengkungan.
+    full_path = repair_path_obstacles(full_path, obs, margin * 0.7)
 
     path_curv = compute_path_curvature(full_path)
     _win      = min(500, len(path_curv) // 4)
@@ -807,12 +777,10 @@ def main_ros_loop():
 
     # Publish path dalam D8 ITS local coords → web UI (Leaflet map display)
     # Hanya saat webui mode agar koordinat cocok dengan referensi GPS web UI
-    _fp_d8 = None
-    _rp_d8 = None
     if _webui_shift is not None:
         _ws = _webui_shift
-        # Tampilkan full_path — path yang sama persis diikuti USV (Chaikin-smoothed, no kink)
-        _fp_disp = full_path
+        # Downsample smooth path (G2CBS bisa ribuan titik) agar tidak terlalu besar
+        _fp_disp = downsample_path(full_path, min_dist=0.8)
         _fp_d8   = [[round(float(pt[0] + float(_ws[0])), 3),
                      round(float(pt[1] + float(_ws[1])), 3)] for pt in _fp_disp]
         # Raw RRT* path — jumlahnya sudah sedikit, kirim semua
@@ -834,9 +802,6 @@ def main_ros_loop():
         rospy.loginfo("=" * 50)
         rospy.loginfo("Path siap di web UI. Tekan 'Start' untuk mulai.")
         rospy.loginfo("=" * 50)
-        # Refresh webui_pts setelah planning selesai — cegah WP yang datang SAAT planning
-        # (latched re-deliver atau user klik Send to ROS saat RRT* jalan) dianggap "baru"
-        webui_pts = _ctrl['webui_waypoints']
         _rate_idle = rospy.Rate(5)
         while not rospy.is_shutdown() and not _ctrl['running']:
             if _ctrl['restart']:
@@ -988,7 +953,6 @@ def main_ros_loop():
     t              = 0.0
     wp_idx         = 1
     in_terminal    = False
-    goal_reached   = False   # flag agar tidak repeat publish saat USV sudah di goal
     # Track semua WP: start (WP1) + via_pts (WP2,...) → goal dicatat terpisah
     # Dengan ini: WP1=start, WP2=via, WP3=goal → sesuai tampilan Web UI & wp_monitor
     _track_pts     = [list(start)] + [list(pt) for pt in via_pts]
@@ -1084,25 +1048,19 @@ def main_ros_loop():
             rospy.logwarn(f">>> TIMEOUT {MAX_SIM_TIME:.0f}s pada t={t:.1f}s | "
                           f"pos=({x:.1f},{y:.1f}) | dist_goal={dist_goal:.2f}m")
             if hardware_mode:
-                # Hardware: jangan shutdown — motor berhenti, node tetap hidup
-                pub_cmd.publish(Twist())
-                pub_state.publish(String(data='stopped'))
-                _ctrl['running'] = False
-                rospy.logwarn("[HW] Timeout — motor berhenti. Tekan Restart untuk misi baru.")
-            else:
-                dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
-                pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
-                                       theta=dynamics.state[2]))
+                pub_cmd.publish(Twist())  # kirim stop sebelum shutdown
+            dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
+            pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
+                                   theta=dynamics.state[2]))
+            if not hardware_mode:
                 save_and_plot_results(log_data)
-                rospy.signal_shutdown("Timeout")
-                break
+            rospy.signal_shutdown("Timeout")
+            break
 
         dist_goal = math.hypot(x - goal[0], y - goal[1])
-        if dist_goal < _goal_min_dist:
+        if dist_goal < _goal_min_dist:          # tracking minimum sepanjang misi
             _goal_min_dist = dist_goal
-        # Guard t > 10.0: cegah false positive GPS drift di detik-detik awal
-        if dist_goal < GOAL_TOL and t > 10.0 and not goal_reached:
-            goal_reached = True
+        if dist_goal < GOAL_TOL:
             rospy.loginfo(f">>> GOAL TERCAPAI pada t = {t:.1f}s")
             _shift_g = _webui_shift if _webui_shift is not None else np.array([0.0, 0.0])
             _tgt_gx  = round(float(goal[0] + _shift_g[0]), 3)
@@ -1118,23 +1076,19 @@ def main_ros_loop():
                 'actual_y':    _act_gy,
                 'error_x':     round(_act_gx - _tgt_gx, 3),
                 'error_y':     round(_act_gy - _tgt_gy, 3),
-                'error_dist':  round(float(_goal_min_dist), 3),
+                'error_dist':  round(float(_goal_min_dist), 3),   # jarak minimum sejak misi mulai
                 'elapsed_time': round(float(t), 1),
                 'timestamp':   rospy.Time.now().to_sec(),
             })))
             if hardware_mode:
-                # Hardware: motor berhenti, node tetap hidup — tidak restart ke PATH READY
-                pub_cmd.publish(Twist())
-                pub_state.publish(String(data='stopped'))
-                _ctrl['running'] = False
-                rospy.loginfo("[HW] Goal tercapai — motor berhenti. Tekan Restart untuk misi baru.")
-            else:
-                dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
-                pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
-                                       theta=dynamics.state[2]))
+                pub_cmd.publish(Twist())  # kirim stop (speed=0) sebelum shutdown
+            dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
+            pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
+                                   theta=dynamics.state[2]))
+            if not hardware_mode:
                 save_and_plot_results(log_data)
-                rospy.signal_shutdown("Selesai")
-                break
+            rospy.signal_shutdown("Selesai")
+            break
 
         # Tracking semua via-point — catat posisi TERDEKAT (minimum distance)
         # Mendukung 2 mode deteksi:
@@ -1164,7 +1118,7 @@ def main_ros_loop():
             _dist_nxt = math.hypot(x - _nxt_pt[0], y - _nxt_pt[1])
 
             _normal_exit = _wp_min['inside'] and dist_wp > _wp_min['dist'] + 0.3
-            _bypass      = (not _wp_min['inside']) and (_dist_nxt < dist_wp) and (t > 5.0) and (_wp_min['dist'] < WP_RADIUS * 2.5)
+            _bypass      = (not _wp_min['inside']) and (_dist_nxt < dist_wp) and (t > 5.0)
 
             if _normal_exit or _bypass:
                 _bx = _wp_min['x']; _by = _wp_min['y']
@@ -1203,7 +1157,7 @@ def main_ros_loop():
             wp_idx = new_idx
 
         curv_now  = abs(path_curv[min(wp_idx, len(path_curv)-1)])
-        lookahead = max(3.0, 5.0 - 2.0 * curv_now)
+        lookahead = max(2.0, 2.5 - 3.0 * curv_now)
         idx_next  = wp_idx
         for i in range(wp_idx, n_wp):
             if math.hypot(full_path[i][0]-x, full_path[i][1]-y) >= lookahead:
@@ -1375,20 +1329,6 @@ def main_ros_loop():
                 cmd_msg.angular.z = rudder_angle  # radians, ±RUDDER_MAX (sudut kemudi fisik)
                 pub_cmd.publish(cmd_msg)
 
-            # Publish control state → monitoring_publisher.py (hardware mode)
-            # Data ini digabung ke /telemetry/nav_status agar ter-record oleh web_ui
-            _ctrl_state_data = {
-                'psi_d_deg':  round(math.degrees(psi_d), 1),
-                'psi_e_deg':  round(math.degrees(psi_e), 2),
-                'rudder_deg': round(math.degrees(rudder_angle), 1),
-                'target_v':   round(float(target_U0), 2),
-                'goal_dist':  round(float(dist_goal), 2),
-                'obs_dist':   round(float(min_dist_obs)
-                                    if math.isfinite(min_dist_obs) else 999.0, 2),
-                'dr_active':  bool(_dr['active']),
-            }
-            pub_ctrl_state.publish(String(data=json.dumps(_ctrl_state_data)))
-
             # Dead reckoning: propagasi posisi saat GPS freeze
             if _dr['active']:
                 _dr['duration'] += dt
@@ -1423,13 +1363,6 @@ def main_ros_loop():
             if abs(dynamics.state[3]) > PHI_CLAMP:
                 dynamics.state[3] = math.copysign(PHI_CLAMP, dynamics.state[3])
                 dynamics.state[7] *= 0.5
-
-        # Republish smooth path setiap 5 detik agar selalu tampil di web UI
-        # (termasuk saat running dan setelah respawn/reconnect)
-        if _fp_d8 is not None and int(t / 5.0) != int((t - dt) / 5.0):
-            pub_path_json.publish(String(data=json.dumps(_fp_d8)))
-            if _rp_d8 is not None:
-                pub_raw_json.publish(String(data=json.dumps(_rp_d8)))
 
         # Log posisi setiap 5 detik sepanjang simulasi
         # Frame: GPS-local space (sama dengan Web UI) jika webui_mode, else algorithm space
@@ -1497,10 +1430,6 @@ def main_ros_loop():
         pub_pos_source.publish(String(data=_pos_src))
 
         if not hardware_mode:
-            _psi_e_max  = math.radians(20.0)
-            _rudder_max = math.radians(float(ctrl_cfg.get('rudder_max_deg', 40.0)))
-            _rudder_sim = float(np.clip(psi_e, -_psi_e_max, _psi_e_max)) \
-                          * (_rudder_max / _psi_e_max)
             _tel = {
                 'sog':          round(float(u),                        2),
                 'cog':          round(float(math.degrees(psi)) % 360,  1),
@@ -1516,12 +1445,6 @@ def main_ros_loop():
                 'obs_dist':     round(float(min_dist_obs) if math.isfinite(min_dist_obs) else 999.0, 2),
                 'sim_t':        round(float(t), 1),
                 'pos_source':   _pos_src,
-                'psi_d_deg':    round(math.degrees(psi_d),       1),
-                'psi_e_deg':    round(math.degrees(psi_e),       2),
-                'rudder_deg':   round(math.degrees(_rudder_sim), 1),
-                'target_v':     round(float(target_U0),          2),
-                'goal_dist':    round(float(dist_goal),          2),
-                'dr_active':    False,
             }
             pub_telemetry.publish(String(data=json.dumps(_tel)))
 
