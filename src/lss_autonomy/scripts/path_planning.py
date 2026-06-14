@@ -542,6 +542,7 @@ def main_ros_loop():
         elif cmd == 'stop':
             _ctrl['running'] = False
             pub_state.publish(String(data='stopped'))
+            pub_cmd.publish(Twist())   # hentikan motor seketika dari state apapun
             rospy.loginfo("[WebUI] STOP → simulasi dihentikan")
         elif cmd == 'restart':
             _ctrl['running'] = False
@@ -802,6 +803,7 @@ def main_ros_loop():
         rospy.loginfo("=" * 50)
         rospy.loginfo("Path siap di web UI. Tekan 'Start' untuk mulai.")
         rospy.loginfo("=" * 50)
+        webui_pts = _ctrl['webui_waypoints']   # refresh setelah planning selesai
         _rate_idle = rospy.Rate(5)
         while not rospy.is_shutdown() and not _ctrl['running']:
             if _ctrl['restart']:
@@ -953,6 +955,7 @@ def main_ros_loop():
     t              = 0.0
     wp_idx         = 1
     in_terminal    = False
+    goal_reached   = False
     # Track semua WP: start (WP1) + via_pts (WP2,...) → goal dicatat terpisah
     # Dengan ini: WP1=start, WP2=via, WP3=goal → sesuai tampilan Web UI & wp_monitor
     _track_pts     = [list(start)] + [list(pt) for pt in via_pts]
@@ -963,12 +966,11 @@ def main_ros_loop():
     _goal_min_dist = float('inf')   # tracking jarak minimum ke goal sepanjang misi
 
     ctrl_cfg    = rospy.get_param('/ctrl', {})
-    WP_RADIUS   = float(ctrl_cfg.get('WP_RADIUS',   2.0))
-    GOAL_TOL    = float(ctrl_cfg.get('GOAL_TOL',    2.0))
+    WP_RADIUS   = float(ctrl_cfg.get('WP_RADIUS',   0.75))
+    GOAL_TOL    = float(ctrl_cfg.get('GOAL_TOL',    0.75))
     # GOAL_RADIUS: zona terminal menuju goal (mulai ramp-down kecepatan).
     # Terpisah dari WP_RADIUS agar via-point detection tidak ikut membesar.
-    # Harus > GOAL_TOL supaya ada ruang ramp-down sebelum berhenti.
-    GOAL_RADIUS = float(ctrl_cfg.get('GOAL_RADIUS', 3.0))
+    GOAL_RADIUS = float(ctrl_cfg.get('GOAL_RADIUS', 0.75))
 
     log_data = []
     dist_goal = math.hypot(dynamics.state[0] - goal[0], dynamics.state[1] - goal[1])
@@ -1048,19 +1050,23 @@ def main_ros_loop():
             rospy.logwarn(f">>> TIMEOUT {MAX_SIM_TIME:.0f}s pada t={t:.1f}s | "
                           f"pos=({x:.1f},{y:.1f}) | dist_goal={dist_goal:.2f}m")
             if hardware_mode:
-                pub_cmd.publish(Twist())  # kirim stop sebelum shutdown
-            dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
-            pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
-                                   theta=dynamics.state[2]))
-            if not hardware_mode:
+                pub_cmd.publish(Twist())
+                pub_state.publish(String(data='stopped'))
+                _ctrl['running'] = False
+                rospy.logwarn("[HW] Timeout — motor berhenti. Tekan Restart untuk misi baru.")
+            else:
+                dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
+                pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
+                                       theta=dynamics.state[2]))
                 save_and_plot_results(log_data)
-            rospy.signal_shutdown("Timeout")
-            break
+                rospy.signal_shutdown("Timeout")
+                break
 
         dist_goal = math.hypot(x - goal[0], y - goal[1])
-        if dist_goal < _goal_min_dist:          # tracking minimum sepanjang misi
+        if dist_goal < _goal_min_dist:
             _goal_min_dist = dist_goal
-        if dist_goal < GOAL_TOL:
+        if dist_goal < GOAL_TOL and t > 10.0 and not goal_reached:
+            goal_reached = True
             rospy.loginfo(f">>> GOAL TERCAPAI pada t = {t:.1f}s")
             _shift_g = _webui_shift if _webui_shift is not None else np.array([0.0, 0.0])
             _tgt_gx  = round(float(goal[0] + _shift_g[0]), 3)
@@ -1076,19 +1082,22 @@ def main_ros_loop():
                 'actual_y':    _act_gy,
                 'error_x':     round(_act_gx - _tgt_gx, 3),
                 'error_y':     round(_act_gy - _tgt_gy, 3),
-                'error_dist':  round(float(_goal_min_dist), 3),   # jarak minimum sejak misi mulai
+                'error_dist':  round(float(_goal_min_dist), 3),
                 'elapsed_time': round(float(t), 1),
                 'timestamp':   rospy.Time.now().to_sec(),
             })))
             if hardware_mode:
-                pub_cmd.publish(Twist())  # kirim stop (speed=0) sebelum shutdown
-            dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
-            pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
-                                   theta=dynamics.state[2]))
-            if not hardware_mode:
+                pub_cmd.publish(Twist())
+                pub_state.publish(String(data='stopped'))
+                _ctrl['running'] = False
+                rospy.loginfo("[HW] Goal tercapai — motor berhenti. Tekan Restart untuk misi baru.")
+            else:
+                dynamics.step(np.array([0.0, 0.0, 0.0, 0.0]), dt)
+                pub_pose.publish(Pose2D(x=dynamics.state[0], y=dynamics.state[1],
+                                       theta=dynamics.state[2]))
                 save_and_plot_results(log_data)
-            rospy.signal_shutdown("Selesai")
-            break
+                rospy.signal_shutdown("Selesai")
+                break
 
         # Tracking semua via-point — catat posisi TERDEKAT (minimum distance)
         # Mendukung 2 mode deteksi:
@@ -1220,7 +1229,7 @@ def main_ros_loop():
             not _lmpc_disable
             and _has_dyn_obs
             and t > 4.0
-            and dist_goal > float(ctrl_cfg.get('GOAL_TOL', 1.5)) * 2
+            and dist_goal > float(ctrl_cfg.get('GOAL_TOL', 0.75)) * 2
             and (
                 obs_status in ['WARN', 'CRITICAL']
                 or (current_mode != 'GLOBAL' and min_dist_obs < lmpc.d_exit)

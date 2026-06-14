@@ -124,9 +124,9 @@ ctrl:
   intMax_phi:  0.5
 
   # Misi
-  WP_RADIUS:  2.0    # zona deteksi via-point WP1 & WP2 (harus < 25% panjang segmen)
-  GOAL_RADIUS: 3.0   # zona terminal goal → mulai ramp-down kecepatan (harus > GOAL_TOL)
-  GOAL_TOL:   2.0    # jarak threshold goal tercapai — GPS outdoor noise ~1-3m, minimal 2.0m
+  WP_RADIUS:  0.75   # zona deteksi via-point WP1 & WP2 (harus < 25% panjang segmen)
+  GOAL_RADIUS: 0.75  # zona terminal goal → mulai ramp-down kecepatan (harus > GOAL_TOL)
+  GOAL_TOL:   0.75   # jarak threshold goal tercapai
   fade_in:    4.0
 
   # Speed control
